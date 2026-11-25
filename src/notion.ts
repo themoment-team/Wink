@@ -4,11 +4,13 @@ export type Tokens = {
   access_token: string;
   refresh_token?: string | null;
   workspace_id: string;
+  workspace_name?: string | null;
   bot_id: string;
 };
 
 type Page = {
   id: string;
+  parent?: { type: string; page_id?: string };
   properties: Record<string, { type: string; title?: { plain_text: string }[] }>;
 };
 
@@ -83,13 +85,15 @@ export class NotionClient {
   async pages(token: string, cursor?: string) {
     const result = await this.request<{ results: Page[]; next_cursor: string | null }>(
       "/search", `Bearer ${token}`,
-      { filter: { property: "object", value: "page" }, start_cursor: cursor, page_size: 50 },
+      { filter: { property: "object", value: "page" }, start_cursor: cursor, page_size: 25 },
     );
+    const titles = new Map(result.results.map((page) => [page.id, pageTitle(page)]));
     return {
-      pages: result.results.map((page) => ({
-        id: page.id,
-        title: pageTitle(page),
-      })),
+      pages: result.results.map((page) => {
+        const title = titles.get(page.id) ?? "제목 없음";
+        const parentTitle = page.parent?.page_id ? titles.get(page.parent.page_id) : undefined;
+        return { id: page.id, title, ...(parentTitle ? { parentTitle } : {}) };
+      }),
       cursor: result.next_cursor,
     };
   }

@@ -6,3 +6,8 @@ dist/
 
 /Wink/
 .idea/
+
+# 로컬 DB / 키 파일
+*.db
+*.db-journal
+*.pem

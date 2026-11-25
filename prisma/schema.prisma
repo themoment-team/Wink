@@ -11,3 +11,102 @@ generator client {
 datasource db {
   provider = "sqlite"
 }
+
+// ─────────────────────────────────────────────
+// 공통 규칙
+// - DB 이름은 snake_case(@@map/@map), TS 필드는 camelCase
+// - 디스코드 ID·GitHub ID는 BigInt (코드에서는 string ↔ BigInt 변환: src/global/util/discordId.ts)
+// - 내부 자동증가 PK(notion_connection.id, project.id)는 Int: SQLite는 INTEGER PRIMARY KEY만
+//   자동 증가되는데 Prisma는 BigInt PK를 BIGINT로 만들어 autoincrement가 동작하지 않음 (Int도 SQLite에서는 64비트로 저장)
+// - (?) nullable 필드는 "연결 전에는 값이 없음"을 의미
+// ─────────────────────────────────────────────
+
+model Guild {
+  guildId   BigInt   @id @map("guild_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  notionConnection NotionConnection?
+  projects         Project[]
+  oauthStates      OauthState[]
+
+  @@map("guild")
+}
+
+model NotionConnection {
+  id            Int      @id @default(autoincrement())
+  guildId       BigInt   @unique @map("guild_id") // 서버당 하나
+  accessToken   String   @map("access_token") // encrypt()로 암호화된 값
+  workspaceId   String   @map("workspace_id")
+  workspaceName String   @map("workspace_name")
+  connectedBy   BigInt   @map("connected_by") // 연결한 디스코드 사용자
+  connectedAt   DateTime @default(now()) @map("connected_at")
+
+  guild Guild @relation(fields: [guildId], references: [guildId], onDelete: Cascade)
+
+  @@map("notion_connection")
+}
+
+model Project {
+  id                   Int      @id @default(autoincrement())
+  guildId              BigInt   @map("guild_id")
+  panelChannelId       BigInt   @unique @map("panel_channel_id") // 채널당 패널 하나
+  panelMessageId       BigInt   @map("panel_message_id")
+  notionPageId         String?  @map("notion_page_id")
+  notionDatabaseId     String?  @map("notion_database_id")
+  githubInstallationId BigInt?  @map("github_installation_id")
+  githubRepo           String?  @map("github_repo") // 예: themoment-team/discord-task-bot
+  reminderDays         Int      @default(7) @map("reminder_days")
+  notifyEnabled        Boolean  @default(true) @map("notify_enabled")
+  createdAt            DateTime @default(now()) @map("created_at")
+
+  guild              Guild               @relation(fields: [guildId], references: [guildId], onDelete: Cascade)
+  alertSubscriptions AlertSubscription[]
+  issueNotifications IssueNotification[]
+
+  @@index([guildId])
+  @@map("project")
+}
+
+model AlertSubscription {
+  projectId     Int      @map("project_id")
+  discordUserId BigInt   @map("discord_user_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, discordUserId])
+  @@map("alert_subscription")
+}
+
+model IssueNotification {
+  projectId   Int      @map("project_id")
+  issueNumber BigInt   @map("issue_number")
+  notifiedAt  DateTime @default(now()) @map("notified_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, issueNumber])
+  @@map("issue_notification")
+}
+
+model OauthState {
+  state         String   @id
+  type          String // "notion" | "github_install" | "github_user"
+  guildId       BigInt   @map("guild_id")
+  discordUserId BigInt   @map("discord_user_id")
+  expiresAt     DateTime @map("expires_at")
+
+  guild Guild @relation(fields: [guildId], references: [guildId], onDelete: Cascade)
+
+  @@index([expiresAt])
+  @@map("oauth_state")
+}
+
+model GithubUserLink {
+  discordUserId BigInt   @id @map("discord_user_id")
+  githubUserId  BigInt   @map("github_user_id")
+  githubLogin   String   @map("github_login")
+  linkedAt      DateTime @default(now()) @map("linked_at")
+
+  @@map("github_user_link")
+}

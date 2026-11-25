@@ -50,22 +50,35 @@ async function main(): Promise<void> {
   }, STATE_CLEANUP_INTERVAL_MS);
   cleanupTimer.unref();
 
-  const shutdown = async (signal: string): Promise<void> => {
-    console.log(`[bot] ${signal} 수신, 종료합니다`);
+  // 열린 자원을 모두 닫는다. process.exit()을 바로 부르지 않고 이벤트 루프가 비면서 종료되게 한다
+  // (Windows에서 닫히는 중인 핸들이 있을 때 process.exit()을 부르면 libuv assertion으로 죽음)
+  let closing = false;
+  const closeAll = async (): Promise<void> => {
+    if (closing) return;
+    closing = true;
     clearInterval(cleanupTimer);
     await client.destroy();
-    server.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await prisma.$disconnect();
-    process.exit(0);
+  };
+
+  const shutdown = async (signal: string): Promise<void> => {
+    console.log(`[bot] ${signal} 수신, 종료합니다`);
+    await closeAll();
   };
   process.once("SIGINT", () => void shutdown("SIGINT"));
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
-  await client.login(config.DISCORD_TOKEN);
+  try {
+    await client.login(config.DISCORD_TOKEN);
+  } catch (error) {
+    await closeAll();
+    throw error;
+  }
 }
 
 main().catch(async (error: unknown) => {
   console.error("[bot] 시작 실패:", error instanceof Error ? error.message : error);
   await prisma.$disconnect().catch(() => {});
-  process.exit(1);
+  process.exitCode = 1;
 });

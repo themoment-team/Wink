@@ -6,5 +6,3 @@ dist/
 
 /Wink/
 .idea/
-*.sqlite
-*.sqlite-*

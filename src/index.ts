@@ -1,5 +1,6 @@
 // 1) config 로드 (필수 환경변수가 없으면 여기서 종료)
 import { config } from "./global/config/index.js";
+import type { Server } from "node:http";
 import { Client, Events, GatewayIntentBits } from "discord.js";
 import { prisma } from "./global/db/index.js";
 import { handleInteraction } from "./global/interaction/index.js";
@@ -18,17 +19,94 @@ import { cleanupExpiredStates, startServer } from "./global/oauth/index.js";
 // ─────────────────────────────────────────────
 
 const STATE_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const SHUTDOWN_TIMEOUT_MS = 10 * 1000;
 
+// ─────────────────────────────────────────────
+// 종료 처리
+// - 자원은 모듈 스코프에 두어, 시작 중 어디서 실패하든 closeAll()로 닫을 수 있게 한다
+// - process.exit()을 바로 부르지 않고 이벤트 루프가 비면서 종료되게 한다
+//   (Windows에서 닫히는 중인 핸들이 있을 때 process.exit()을 부르면 libuv assertion으로 죽음)
+// - 각 단계는 서로 격리: 하나가 실패해도 나머지는 계속 닫고, closeAll()은 reject 하지 않는다
+// - 제한 시간 안에 끝나지 않으면 워치독이 강제 종료한다
+// ─────────────────────────────────────────────
+let server: Server | undefined;
+let client: Client | undefined;
+let cleanupTimer: NodeJS.Timeout | undefined;
+let stopping = false;
+
+/** 종료 요청(Ctrl+C 등) 이후 시작 절차를 멈추기 위한 신호 */
+class StopRequested extends Error {}
+
+function throwIfStopping(): void {
+  if (stopping) throw new StopRequested();
+}
+
+/** 종료 단계 하나를 실행하고, 실패해도 로그만 남기고 넘어간다 */
+async function closeStep(name: string, close: () => Promise<void>): Promise<void> {
+  try {
+    await close();
+  } catch (error) {
+    console.error(`[bot] ${name} 종료 실패:`, error instanceof Error ? error.message : error);
+  }
+}
+
+/**
+ * 지금까지 열린 자원을 모두 닫는다. 여러 번 불러도 안전하다.
+ * (각 자원은 닫기 전에 변수에서 꺼내므로 한 번만 닫히고, 나중에 열린 자원도 다시 부르면 닫힌다)
+ */
+async function closeAll(): Promise<void> {
+  if (!stopping) {
+    stopping = true;
+    setTimeout(() => {
+      console.error(`[bot] ${SHUTDOWN_TIMEOUT_MS / 1000}초 안에 종료되지 않아 강제 종료합니다`);
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS).unref();
+  }
+
+  if (cleanupTimer) {
+    clearInterval(cleanupTimer);
+    cleanupTimer = undefined;
+  }
+
+  const discord = client;
+  client = undefined;
+  if (discord) await closeStep("디스코드 연결", () => discord.destroy());
+
+  const http = server;
+  server = undefined;
+  if (http) {
+    await closeStep("HTTP 서버", () => new Promise<void>((resolve, reject) => {
+      http.close((error) => (error ? reject(error) : resolve()));
+      // keep-alive·진행 중 커넥션이 남아 있으면 close 콜백이 오지 않으므로 함께 끊는다
+      http.closeAllConnections();
+    }));
+  }
+
+  await closeStep("DB 연결", () => prisma.$disconnect());
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    console.log(`[bot] ${signal} 수신, 종료합니다`);
+    void closeAll();
+  });
+}
+
+// ─────────────────────────────────────────────
+// 시작
+// ─────────────────────────────────────────────
 async function main(): Promise<void> {
   // 2) Prisma 연결
   await prisma.$connect();
+  throwIfStopping();
   console.log("[db] 연결됨");
 
   // 3) Express(OAuth 콜백) 서버 시작
-  const server = await startServer();
+  server = await startServer();
+  throwIfStopping();
 
   // 4) 디스코드 클라이언트
-  const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+  client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
   client.once(Events.ClientReady, (readyClient) => {
     console.log(`[bot] ${readyClient.user.tag} 로그인 완료`);
@@ -43,29 +121,23 @@ async function main(): Promise<void> {
   // TODO(2번 담당): /패널 슬래시 명령어 등록 및 처리 (라우터는 슬래시 명령어를 처리하지 않음)
 
   // 만료된 oauth_state 주기적으로 정리
-  const cleanupTimer = setInterval(() => {
+  cleanupTimer = setInterval(() => {
     cleanupExpiredStates().catch((error: unknown) => {
       console.error("[oauth] 만료 state 정리 실패", error instanceof Error ? error.message : error);
     });
   }, STATE_CLEANUP_INTERVAL_MS);
   cleanupTimer.unref();
 
-  const shutdown = async (signal: string): Promise<void> => {
-    console.log(`[bot] ${signal} 수신, 종료합니다`);
-    clearInterval(cleanupTimer);
-    await client.destroy();
-    server.close();
-    await prisma.$disconnect();
-    process.exit(0);
-  };
-  process.once("SIGINT", () => void shutdown("SIGINT"));
-  process.once("SIGTERM", () => void shutdown("SIGTERM"));
-
   await client.login(config.DISCORD_TOKEN);
 }
 
 main().catch(async (error: unknown) => {
-  console.error("[bot] 시작 실패:", error instanceof Error ? error.message : error);
-  await prisma.$disconnect().catch(() => {});
-  process.exit(1);
+  // 종료 요청 중에 난 에러(예: Ctrl+C로 로그인이 중단됨)는 실패가 아니다
+  if (!stopping && !(error instanceof StopRequested)) {
+    // 원래 원인을 먼저 남긴다. 정리 단계 에러는 closeStep이 따로 로그를 남긴다
+    console.error("[bot] 시작 실패:", error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  }
+  // 시작 중 어디서 실패했든, 그때까지 열린 자원을 모두 닫는다
+  await closeAll();
 });

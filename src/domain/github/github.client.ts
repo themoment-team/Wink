@@ -8,11 +8,31 @@ import { config } from "../../global/config/index.js";
  *
  * - 앱 객체는 처음 쓸 때 한 번만 만든다 (GitHub 설정이 없는 팀원도 봇은 실행할 수 있게)
  * - 설치 토큰(installation access token) 발급·갱신·캐시는 Octokit이 알아서 한다 → DB에 저장하지 않는다
- * - installationId: DB의 project.githubInstallationId(BigInt)를 Number()로 바꿔서 넘기면 된다
- *   (GitHub installation ID는 Number 안전 범위 안의 값)
+ * - installationId: DB의 project.githubInstallationId(bigint)를 그대로 넘긴다 (Number() 변환은 여기서만 한다)
+ * - 모든 요청에 GitHub REST API 버전을 고정해서 보낸다 (기본 버전 2022-11-28은 2028-03-10 지원 종료)
  */
 
+/** https://docs.github.com/en/rest/about-the-rest-api/api-versions */
+export const GITHUB_API_VERSION = "2026-03-10";
+
 let app: App | undefined;
+
+type Hookable = Pick<App["octokit"], "hook">;
+
+/** 이 Octokit이 보내는 모든 요청에 API 버전 헤더를 붙인다 */
+function pinApiVersion(octokit: Hookable): void {
+  octokit.hook.before("request", (options) => {
+    options.headers["x-github-api-version"] = GITHUB_API_VERSION;
+  });
+}
+
+/** DB의 bigint 설치 ID를 Octokit이 받는 number로 바꾼다 (안전 범위를 넘으면 에러) */
+function toOctokitId(installationId: bigint): number {
+  if (installationId <= 0n || installationId > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`올바르지 않은 GitHub 설치 ID입니다: ${installationId}`);
+  }
+  return Number(installationId);
+}
 
 function loadPrivateKey(path: string): string {
   try {
@@ -32,6 +52,7 @@ function getApp(): App {
     throw new Error(".env에 GITHUB_APP_ID와 GITHUB_PRIVATE_KEY_PATH를 설정해 주세요.");
   }
   app = new App({ appId: GITHUB_APP_ID, privateKey: loadPrivateKey(GITHUB_PRIVATE_KEY_PATH) });
+  pinApiVersion(app.octokit); // 설치 토큰 발급 등 앱 자체 요청
   return app;
 }
 
@@ -44,12 +65,14 @@ function splitFullName(fullName: string): { owner: string; repo: string } {
 }
 
 /** 설치(installation) 권한으로 인증된 Octokit을 반환한다. 여기 없는 GitHub API를 직접 호출할 때 사용. */
-export async function getInstallationOctokit(installationId: number): Promise<InstallationOctokit> {
-  return getApp().getInstallationOctokit(installationId);
+export async function getInstallationOctokit(installationId: bigint): Promise<InstallationOctokit> {
+  const octokit = await getApp().getInstallationOctokit(toOctokitId(installationId));
+  pinApiVersion(octokit);
+  return octokit;
 }
 
 /** 앱이 설치된 저장소의 full_name 목록("owner/repo")을 반환한다. */
-export async function listRepos(installationId: number): Promise<string[]> {
+export async function listRepos(installationId: bigint): Promise<string[]> {
   const octokit = await getInstallationOctokit(installationId);
   const perPage = 100;
   const repos: string[] = [];
@@ -68,7 +91,7 @@ export interface CreatedIssue {
 
 /** 저장소에 이슈를 만들고 { number, url }을 반환한다. assignees는 GitHub 로그인 이름 목록. */
 export async function createIssue(
-  installationId: number,
+  installationId: bigint,
   fullName: string,
   title: string,
   body?: string,

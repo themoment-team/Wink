@@ -5,12 +5,19 @@ import { Client, Events, GatewayIntentBits } from "discord.js";
 import { prisma } from "./global/db/index.js";
 import { handleInteraction } from "./global/interaction/index.js";
 import { cleanupExpiredStates, startServer } from "./global/oauth/index.js";
+import { onGuildJoined } from "./domain/guild/index.js";
+import {
+  PANEL_COMMAND_NAME,
+  cleanupDeletedPanelChannels,
+  ensurePanelEmojis,
+  handlePanelCommand,
+  onChannelDeleted,
+  registerPanelCommand,
+} from "./domain/panel/index.js";
 
 // ─────────────────────────────────────────────
 // 각 기능 등록 (registerHandler / registerRoute 호출하는 파일을 여기서 import)
 // startServer() 전에 import 되어야 registerRoute가 동작한다.
-// TODO(2번 담당): import "./domain/guild/index.js";  // guildCreate → guild 저장
-// TODO(2번 담당): import "./domain/panel/index.js";  // /패널 명령어, 패널 메시지
 // TODO(노션 담당): import "./domain/notion/index.js";
 // TODO(GitHub 담당): import "./domain/github/index.js";
 // TODO(태스크 담당): import "./domain/task/index.js";
@@ -110,15 +117,30 @@ async function main(): Promise<void> {
 
   client.once(Events.ClientReady, (readyClient) => {
     console.log(`[bot] ${readyClient.user.tag} 로그인 완료`);
+    void (async () => {
+      // 로고 이모지를 먼저 준비해야 /패널로 올린 패널 버튼에 로고가 빠지지 않는다
+      await ensurePanelEmojis(readyClient);
+      await registerPanelCommand(readyClient);
+      await cleanupDeletedPanelChannels(readyClient);
+    })();
   });
 
-  // 버튼 · 선택 메뉴 · 모달 제출 → 공통 라우터
+  client.on(Events.GuildCreate, (guild) => {
+    void onGuildJoined(guild.id);
+  });
+
+  client.on(Events.ChannelDelete, (channel) => {
+    if (!channel.isDMBased()) void onChannelDeleted(channel.guildId, channel.id);
+  });
+
+  // /패널 → 패널, 버튼 · 선택 메뉴 · 모달 제출 → 공통 라우터
   client.on(Events.InteractionCreate, (interaction) => {
+    if (interaction.isChatInputCommand() && interaction.commandName === PANEL_COMMAND_NAME) {
+      void handlePanelCommand(interaction);
+      return;
+    }
     void handleInteraction(interaction);
   });
-
-  // TODO(2번 담당): client.on(Events.GuildCreate, ...) — 봇이 서버에 들어오면 guild 저장
-  // TODO(2번 담당): /패널 슬래시 명령어 등록 및 처리 (라우터는 슬래시 명령어를 처리하지 않음)
 
   // 만료된 oauth_state 주기적으로 정리
   cleanupTimer = setInterval(() => {

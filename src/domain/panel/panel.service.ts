@@ -157,9 +157,17 @@ async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
   try {
     await prisma.project.update({ where: { id: project.id }, data: { panelMessageId: toBigIntId(message.id) } });
   } catch (error) {
-    // 메시지 ID 없이 남은 project는 다시 찾을 수 없으므로 패널과 함께 되돌린다
-    await safeDelete(message);
-    await deleteProjectQuietly(project.id);
+    // 패널을 지운 경우에만 project도 지운다.
+    // 패널이 남았는데 project를 지우면 버튼이 동작하지 않으므로 보류 상태로 두고 봇 재시작 시 정리한다.
+    const removed = await message.delete().then(
+      () => true,
+      (deleteError: unknown) => {
+        console.error(`[panel] 메시지 삭제 실패 (message ${message.id}):`, errorMessage(deleteError));
+        return false;
+      },
+    );
+    if (removed) await deleteProjectQuietly(project.id);
+    else console.error(`[panel] 패널 삭제 실패 - project ${project.id} 보류 (봇 재시작 시 정리)`);
     throw error;
   }
 

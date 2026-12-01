@@ -1,5 +1,3 @@
-import { createPrivateKey } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { App } from "@octokit/app";
 import { config } from "../../global/config/index.js";
 
@@ -12,7 +10,12 @@ import { config } from "../../global/config/index.js";
  * - 모든 요청에 GitHub REST API 버전을 고정해서 보낸다 (기본 버전 2022-11-28은 2028-03-10 지원 종료)
  */
 
-/** https://docs.github.com/en/rest/about-the-rest-api/api-versions */
+/**
+ * https://docs.github.com/en/rest/about-the-rest-api/api-versions
+ * 2026-12-01 확인: 지원 버전은 2026-03-10, 2022-11-28(2028-03-10 지원 종료).
+ * 2026-03-10의 breaking change(has_downloads·단수 assignee 제거 등)는 이 파일이 쓰는 필드
+ * (full_name, number, html_url, assignees)에 영향이 없다.
+ */
 export const GITHUB_API_VERSION = "2026-03-10";
 
 let app: App | undefined;
@@ -34,24 +37,14 @@ function toOctokitId(installationId: bigint): number {
   return Number(installationId);
 }
 
-function loadPrivateKey(path: string): string {
-  try {
-    // GitHub가 주는 PKCS#1 키도, PKCS#8 키도 모두 받아서 PKCS#8로 통일 (형식이 틀리면 여기서 바로 에러)
-    return createPrivateKey(readFileSync(path, "utf8")).export({ type: "pkcs8", format: "pem" }).toString();
-  } catch (error) {
-    // 키 내용이 에러 메시지에 섞이지 않도록 원인 코드만 남긴다
-    const reason = (error as NodeJS.ErrnoException).code ?? "형식 오류";
-    throw new Error(`GitHub App 비밀키를 읽을 수 없습니다: ${path} (${reason})`, { cause: error });
-  }
-}
-
 function getApp(): App {
   if (app) return app;
-  const { GITHUB_APP_ID, GITHUB_PRIVATE_KEY_PATH } = config;
-  if (!GITHUB_APP_ID || !GITHUB_PRIVATE_KEY_PATH) {
+  // 비밀키는 config가 시작할 때 읽고 검증해서 PKCS#8로 바꿔 둔다 (여기서 파일을 다시 읽지 않는다)
+  const { GITHUB_APP_ID, GITHUB_PRIVATE_KEY } = config;
+  if (!GITHUB_APP_ID || !GITHUB_PRIVATE_KEY) {
     throw new Error(".env에 GITHUB_APP_ID와 GITHUB_PRIVATE_KEY_PATH를 설정해 주세요.");
   }
-  app = new App({ appId: GITHUB_APP_ID, privateKey: loadPrivateKey(GITHUB_PRIVATE_KEY_PATH) });
+  app = new App({ appId: GITHUB_APP_ID, privateKey: GITHUB_PRIVATE_KEY });
   pinApiVersion(app.octokit); // 설치 토큰 발급 등 앱 자체 요청
   return app;
 }
@@ -64,7 +57,11 @@ function splitFullName(fullName: string): { owner: string; repo: string } {
   return { owner: match[1]!, repo: match[2]! };
 }
 
-/** 설치(installation) 권한으로 인증된 Octokit을 반환한다. 여기 없는 GitHub API를 직접 호출할 때 사용. */
+/**
+ * 설치(installation) 권한으로 인증된 Octokit을 반환한다. 여기 없는 GitHub API를 직접 호출할 때 사용.
+ * 이 Octokit은 그 설치가 접근할 수 있는 모든 저장소를 호출할 수 있으므로, 대상 저장소는
+ * 반드시 installationId와 같은 project 레코드(githubRepo)에서 가져온다.
+ */
 export async function getInstallationOctokit(installationId: bigint): Promise<InstallationOctokit> {
   const octokit = await getApp().getInstallationOctokit(toOctokitId(installationId));
   pinApiVersion(octokit);
@@ -104,6 +101,9 @@ export interface CreatedIssue {
 /**
  * 저장소에 이슈를 만들고 { number, url, assignees, assigneeFailed }를 반환한다. assignees는 GitHub 로그인 이름 목록.
  * 담당자 지정은 이슈를 만든 뒤 따로 한다: 협업자가 아닌 로그인이 섞이거나 지정이 실패해도 이슈는 만들어진다.
+ *
+ * installationId와 fullName은 서로 맞는지 검사하지 않는다. 같은 설치가 접근할 수 있는 다른 저장소를 넘기면
+ * 그 저장소에 이슈가 만들어지므로, 두 값은 반드시 같은 project 레코드(githubInstallationId, githubRepo)에서 함께 가져온다.
  */
 export async function createIssue(
   installationId: bigint,

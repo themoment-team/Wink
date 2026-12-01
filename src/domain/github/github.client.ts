@@ -75,14 +75,15 @@ export async function getInstallationOctokit(installationId: bigint): Promise<In
 export async function listRepos(installationId: bigint): Promise<string[]> {
   const octokit = await getInstallationOctokit(installationId);
   const perPage = 100;
-  const repos: string[] = [];
+  // 페이지를 넘기는 중에 저장소가 바뀌면 같은 저장소가 두 번 올 수 있어 Set으로 모은다
+  const repos = new Set<string>();
   for (let page = 1; ; page++) {
     const { data } = await octokit.request("GET /installation/repositories", { per_page: perPage, page });
-    repos.push(...data.repositories.map((repo) => repo.full_name));
+    for (const repo of data.repositories) repos.add(repo.full_name);
     // total_count는 페이지를 넘기는 중에 바뀔 수 있으므로 마지막 페이지(100개 미만)로만 끝을 판단한다
     if (data.repositories.length < perPage) break;
   }
-  return repos;
+  return [...repos];
 }
 
 /** GitHub 이슈 제목 최대 길이 */
@@ -93,11 +94,16 @@ export interface CreatedIssue {
   url: string;
   /** 실제로 담당자로 지정된 GitHub 로그인 (저장소 협업자가 아니면 빠진다) */
   assignees: string[];
+  /**
+   * 담당자 지정 요청 자체가 실패했으면 true (권한 부족, 담당자 10명 초과 등).
+   * false인데 assignees가 비어 있으면: 넘긴 담당자가 없었거나 모두 협업자가 아니어서 빠진 것
+   */
+  assigneeFailed: boolean;
 }
 
 /**
- * 저장소에 이슈를 만들고 { number, url, assignees }를 반환한다. assignees는 GitHub 로그인 이름 목록.
- * 담당자 지정은 이슈를 만든 뒤 따로 한다: 협업자가 아닌 로그인이 섞여도 이슈는 만들어진다.
+ * 저장소에 이슈를 만들고 { number, url, assignees, assigneeFailed }를 반환한다. assignees는 GitHub 로그인 이름 목록.
+ * 담당자 지정은 이슈를 만든 뒤 따로 한다: 협업자가 아닌 로그인이 섞이거나 지정이 실패해도 이슈는 만들어진다.
  */
 export async function createIssue(
   installationId: bigint,
@@ -120,7 +126,7 @@ export async function createIssue(
     ...(body !== undefined && { body }),
   });
 
-  const created: CreatedIssue = { number: issue.number, url: issue.html_url, assignees: [] };
+  const created: CreatedIssue = { number: issue.number, url: issue.html_url, assignees: [], assigneeFailed: false };
   if (assignees === undefined || assignees.length === 0) return created;
 
   try {
@@ -133,8 +139,11 @@ export async function createIssue(
     });
     created.assignees = (data.assignees ?? []).map((user) => user.login);
   } catch (error) {
-    // 이슈는 이미 만들어졌으므로 담당자 지정 실패로 전체를 실패시키지 않는다 (로그인 이름은 로그에 남기지 않는다)
-    console.error(`[github] 이슈 #${issue.number} 담당자 지정 실패:`, error instanceof Error ? error.message : error);
+    // 이슈는 이미 만들어졌으므로 담당자 지정 실패로 전체를 실패시키지 않는다
+    // Octokit 에러 메시지에는 GitHub 응답(실패한 로그인 값 등)이 섞일 수 있어 상태 코드만 남긴다
+    created.assigneeFailed = true;
+    const status = (error as { status?: unknown }).status;
+    console.error(`[github] 이슈 #${issue.number} 담당자 지정 실패 (status=${typeof status === "number" ? status : "-"})`);
   }
   return created;
 }

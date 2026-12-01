@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { createPrivateKey } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
 
@@ -63,8 +64,15 @@ function loadConfig(): Config {
 
   // 실행 위치가 달라져도 같은 파일을 가리키도록 시작 시점에 절대 경로로 고정한다
   const githubPrivateKeyPath = rawKeyPath === undefined ? undefined : resolve(rawKeyPath);
-  if (githubPrivateKeyPath !== undefined && !existsSync(githubPrivateKeyPath)) {
-    fail(`GITHUB_PRIVATE_KEY_PATH 파일이 없습니다: ${githubPrivateKeyPath}`);
+  if (githubPrivateKeyPath !== undefined) {
+    try {
+      // 파일이 있는지뿐 아니라 키 형식까지 시작할 때 확인한다
+      createPrivateKey(readFileSync(githubPrivateKeyPath, "utf8"));
+    } catch (error) {
+      // 키 내용은 출력하지 않고 원인 코드만 남긴다
+      const reason = (error as NodeJS.ErrnoException).code ?? "형식 오류";
+      fail(`GITHUB_PRIVATE_KEY_PATH를 읽을 수 없습니다: ${githubPrivateKeyPath} (${reason})`);
+    }
   }
 
   return {

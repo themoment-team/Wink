@@ -64,6 +64,8 @@ npx prisma migrate dev
 npm run dev
 ```
 
+서버 배포는 [docs/deploy.md](docs/deploy.md)를 참고하세요.
+
 ## 팀 컨벤션
 - 커밋: `타입(도메인): 변경 사항` (feat, fix, refactor, chore, test, docs)
 - 브랜치: `타입/kebab-english`

@@ -34,7 +34,16 @@ vi .env
 ```bash
 mkdir -p data secrets
 sudo chown 1000:1000 data   # 컨테이너는 node(uid 1000) 사용자로 실행되어 DB를 쓰려면 필요
+```
+
+로컬 PC에서 키 파일을 서버로 보낸 뒤, 서버에서 컨테이너 사용자만 읽을 수 있게 권한을 줄입니다.
+
+```bash
 scp github-app.pem <서버>:~/Wink/secrets/   # 로컬 PC에서 실행
+
+# 서버에서 실행
+sudo chown 1000:1000 secrets/github-app.pem
+sudo chmod 600 secrets/github-app.pem
 ```
 
 > `data` 폴더를 만들지 않고 실행하면 Docker가 root 소유로 만들어 봇이 DB를 쓰지 못하고 재시작을 반복합니다. 이때는 위 `chown`을 실행한 뒤 다시 시작하세요.
@@ -65,6 +74,9 @@ docker compose restart         # 재시작
 docker compose down            # 중지
 ```
 
+- `restart: unless-stopped`는 프로세스가 **종료됐을 때만** 다시 시작합니다. `unhealthy`로 표시돼도 자동으로 재시작하지 않으니, 그때는 로그를 확인하고 직접 `docker compose restart` 하세요.
+- 처음 시작할 때는 마이그레이션 때문에 `healthy`가 되기까지 최대 2분 정도 걸릴 수 있습니다.
+
 ## 6. DB 백업
 
 DB는 서버의 `data/wink.db` 하나입니다. 컨테이너를 지워도 남지만, 주기적으로 백업해 두세요.
@@ -94,8 +106,22 @@ Express 서버는 서버 내부(`127.0.0.1:3000`)에서만 열려 있습니다.
 > 아래 명령은 `/etc/caddy/Caddyfile`을 **덮어씁니다.** Caddy를 새로 설치한 서버 기준입니다.
 > 이미 다른 사이트를 Caddy로 운영 중이라면 덮어쓰지 말고, 기존 파일에 아래 `wink.example.com { ... }` 블록만 추가하세요.
 
+Caddy는 Ubuntu 22.04 이하 기본 저장소에 없으므로 공식 저장소를 추가해 설치합니다.
+명령이 바뀌었을 수 있으니 [공식 설치 문서](https://caddyserver.com/docs/install#debian-ubuntu-raspbian)와 한 번 비교해 보세요.
+
 ```bash
+sudo apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+sudo chmod o+r /etc/apt/sources.list.d/caddy-stable.list
+sudo apt update
 sudo apt install -y caddy
+```
+
+`wink.example.com`은 실제 도메인으로 바꿔서 실행하세요.
+
+```bash
 sudo tee /etc/caddy/Caddyfile <<'EOF'
 wink.example.com {
     reverse_proxy 127.0.0.1:3000

@@ -10,6 +10,8 @@ services:
       DATABASE_URL: file:/app/data/wink.db
       PORT: "3000"
     ports:
+      # 앱은 컨테이너 안에서 0.0.0.0으로 열리므로 외부 노출을 막는 건 이 127.0.0.1 바인딩뿐이다
+      # "3000:3000"으로 바꾸지 말고, 외부 접속은 Caddy(docs/deploy.md 7번)를 거친다
       - "127.0.0.1:3000:3000"
     volumes:
       - ./data:/app/data

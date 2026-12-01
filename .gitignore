@@ -11,6 +11,3 @@ dist/
 *.db
 *.db-journal
 *.pem
-
-# 로컬 테스트 스크립트 (installation_id 등 포함)
-scripts/

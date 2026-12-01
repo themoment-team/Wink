@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
 
 loadDotenv({ quiet: true });
@@ -13,7 +15,7 @@ export interface Config {
   ENCRYPTION_KEY: string;
   /** GitHub App ID (선택: 없으면 GitHub 기능을 쓰는 순간 에러) */
   GITHUB_APP_ID: string | undefined;
-  /** GitHub App 비밀키(.pem) 파일 경로 (선택) */
+  /** GitHub App 비밀키(.pem) 파일의 절대 경로 (선택, GITHUB_APP_ID와 함께 설정) */
   GITHUB_PRIVATE_KEY_PATH: string | undefined;
 }
 
@@ -53,13 +55,25 @@ function loadConfig(): Config {
     fail("GITHUB_APP_ID는 숫자여야 합니다 (GitHub App 설정 페이지의 App ID).");
   }
 
+  // 둘 다 없으면 GitHub 기능 OFF, 하나만 있으면 시작할 때 막는다
+  const rawKeyPath = readEnv("GITHUB_PRIVATE_KEY_PATH");
+  if ((githubAppId === undefined) !== (rawKeyPath === undefined)) {
+    fail("GITHUB_APP_ID와 GITHUB_PRIVATE_KEY_PATH는 같이 설정하거나 같이 비워 두세요.");
+  }
+
+  // 실행 위치가 달라져도 같은 파일을 가리키도록 시작 시점에 절대 경로로 고정한다
+  const githubPrivateKeyPath = rawKeyPath === undefined ? undefined : resolve(rawKeyPath);
+  if (githubPrivateKeyPath !== undefined && !existsSync(githubPrivateKeyPath)) {
+    fail(`GITHUB_PRIVATE_KEY_PATH 파일이 없습니다: ${githubPrivateKeyPath}`);
+  }
+
   return {
     DISCORD_TOKEN: readEnv("DISCORD_TOKEN")!,
     DATABASE_URL: readEnv("DATABASE_URL")!,
     PORT: port,
     ENCRYPTION_KEY: encryptionKey,
     GITHUB_APP_ID: githubAppId,
-    GITHUB_PRIVATE_KEY_PATH: readEnv("GITHUB_PRIVATE_KEY_PATH"),
+    GITHUB_PRIVATE_KEY_PATH: githubPrivateKeyPath,
   };
 }
 

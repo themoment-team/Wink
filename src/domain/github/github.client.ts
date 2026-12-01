@@ -41,7 +41,7 @@ function loadPrivateKey(path: string): string {
   } catch (error) {
     // 키 내용이 에러 메시지에 섞이지 않도록 원인 코드만 남긴다
     const reason = (error as NodeJS.ErrnoException).code ?? "형식 오류";
-    throw new Error(`GitHub App 비밀키를 읽을 수 없습니다: ${path} (${reason})`);
+    throw new Error(`GitHub App 비밀키를 읽을 수 없습니다: ${path} (${reason})`, { cause: error });
   }
 }
 
@@ -79,17 +79,26 @@ export async function listRepos(installationId: bigint): Promise<string[]> {
   for (let page = 1; ; page++) {
     const { data } = await octokit.request("GET /installation/repositories", { per_page: perPage, page });
     repos.push(...data.repositories.map((repo) => repo.full_name));
-    if (data.repositories.length < perPage || repos.length >= data.total_count) break;
+    // total_count는 페이지를 넘기는 중에 바뀔 수 있으므로 마지막 페이지(100개 미만)로만 끝을 판단한다
+    if (data.repositories.length < perPage) break;
   }
   return repos;
 }
 
+/** GitHub 이슈 제목 최대 길이 */
+export const ISSUE_TITLE_MAX_LENGTH = 256;
+
 export interface CreatedIssue {
   number: number;
   url: string;
+  /** 실제로 담당자로 지정된 GitHub 로그인 (저장소 협업자가 아니면 빠진다) */
+  assignees: string[];
 }
 
-/** 저장소에 이슈를 만들고 { number, url }을 반환한다. assignees는 GitHub 로그인 이름 목록. */
+/**
+ * 저장소에 이슈를 만들고 { number, url, assignees }를 반환한다. assignees는 GitHub 로그인 이름 목록.
+ * 담당자 지정은 이슈를 만든 뒤 따로 한다: 협업자가 아닌 로그인이 섞여도 이슈는 만들어진다.
+ */
 export async function createIssue(
   installationId: bigint,
   fullName: string,
@@ -97,14 +106,35 @@ export async function createIssue(
   body?: string,
   assignees?: string[],
 ): Promise<CreatedIssue> {
+  const trimmedTitle = title.trim();
+  if (trimmedTitle.length === 0 || trimmedTitle.length > ISSUE_TITLE_MAX_LENGTH) {
+    throw new Error(`이슈 제목은 1~${ISSUE_TITLE_MAX_LENGTH}자여야 합니다 (현재 ${trimmedTitle.length}자)`);
+  }
+
   const { owner, repo } = splitFullName(fullName);
   const octokit = await getInstallationOctokit(installationId);
-  const { data } = await octokit.request("POST /repos/{owner}/{repo}/issues", {
+  const { data: issue } = await octokit.request("POST /repos/{owner}/{repo}/issues", {
     owner,
     repo,
-    title,
+    title: trimmedTitle,
     ...(body !== undefined && { body }),
-    ...(assignees !== undefined && assignees.length > 0 && { assignees }),
   });
-  return { number: data.number, url: data.html_url };
+
+  const created: CreatedIssue = { number: issue.number, url: issue.html_url, assignees: [] };
+  if (assignees === undefined || assignees.length === 0) return created;
+
+  try {
+    // 협업자가 아닌 로그인은 GitHub가 조용히 빼고 나머지만 지정한다
+    const { data } = await octokit.request("POST /repos/{owner}/{repo}/issues/{issue_number}/assignees", {
+      owner,
+      repo,
+      issue_number: issue.number,
+      assignees,
+    });
+    created.assignees = (data.assignees ?? []).map((user) => user.login);
+  } catch (error) {
+    // 이슈는 이미 만들어졌으므로 담당자 지정 실패로 전체를 실패시키지 않는다 (로그인 이름은 로그에 남기지 않는다)
+    console.error(`[github] 이슈 #${issue.number} 담당자 지정 실패:`, error instanceof Error ? error.message : error);
+  }
+  return created;
 }

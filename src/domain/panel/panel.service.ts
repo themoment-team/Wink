@@ -16,9 +16,12 @@ import type { Project } from "../../generated/prisma/client.js";
 import { prisma } from "../../global/db/index.js";
 import { toBigIntId, toStringId } from "../../global/util/discordId.js";
 import { ensureGuild } from "../guild/index.js";
-import { buildNewPanelMessage, buildPanelMessage } from "./panel.view.js";
+import { buildPanelMessage } from "./panel.view.js";
 
 export type PanelChannel = TextChannel | NewsChannel;
+
+/** 패널 전송 전 project의 panelMessageId (디스코드 메시지 ID는 0이 될 수 없음) */
+const PENDING_MESSAGE_ID = 0n;
 
 const REQUIRED_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -72,6 +75,7 @@ async function fetchPanelChannel(guild: Guild, channelId: bigint): Promise<Panel
 }
 
 async function fetchPanelMessage(channel: PanelChannel, messageId: bigint): Promise<Message | null> {
+  if (messageId === PENDING_MESSAGE_ID) return null;
   try {
     // 삭제 이벤트를 받지 않으므로(Guilds Intent만 사용) 캐시를 믿지 않고 항상 디스코드에 확인한다
     return await channel.messages.fetch({ message: toStringId(messageId), force: true });
@@ -89,41 +93,46 @@ async function safeDelete(message: Message): Promise<void> {
   }
 }
 
+async function deleteProjectQuietly(projectId: number): Promise<void> {
+  await prisma.project.delete({ where: { id: projectId } }).catch((error: unknown) => {
+    console.error(`[panel] project ${projectId} 되돌리기 실패:`, errorMessage(error));
+  });
+}
+
 /**
  * 새 project + 패널 메시지 생성
- * customId에 project.id가 필요한데 project에는 panelMessageId가 필수이므로
- * 버튼 없는 패널 전송 → project 생성 → 버튼만 edit 순서로 진행한다.
- * (보낸 직후 임베드를 edit 하면 디스코드가 반영하지 않으므로 임베드는 처음부터 최종 내용으로 보낸다)
+ * 버튼 customId에 project.id가 필요하므로 project를 먼저 만들고(메시지 ID는 임시값),
+ * 버튼까지 완성된 패널을 한 번에 보낸 뒤 메시지 ID를 저장한다.
+ * 보낸 직후 메시지를 수정하면 디스코드 화면에 반영되지 않는 경우가 있어(#9) 수정하지 않는다.
  */
 async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
-  const message = await channel.send({ ...buildNewPanelMessage(), flags: MessageFlags.SuppressNotifications });
+  const project = await prisma.project.create({
+    data: {
+      guildId: toBigIntId(channel.guildId),
+      panelChannelId: toBigIntId(channel.id),
+      panelMessageId: PENDING_MESSAGE_ID,
+    },
+  });
 
-  let project: Project;
+  let message: Message;
   try {
-    project = await prisma.project.create({
-      data: {
-        guildId: toBigIntId(channel.guildId),
-        panelChannelId: toBigIntId(channel.id),
-        panelMessageId: toBigIntId(message.id),
-      },
-    });
+    message = await channel.send({ ...buildPanelMessage(project), flags: MessageFlags.SuppressNotifications });
   } catch (error) {
-    await safeDelete(message);
+    await deleteProjectQuietly(project.id);
     throw error;
   }
 
   try {
-    const panel = await message.edit({ components: buildPanelMessage(project).components });
-    console.log(`[panel] 패널 게시 - 새 project (guild ${channel.guildId}, channel ${channel.id}, project ${project.id})`);
-    return panel;
+    await prisma.project.update({ where: { id: project.id }, data: { panelMessageId: toBigIntId(message.id) } });
   } catch (error) {
-    // 버튼 없는 패널이 남아 있으면 이후 "살아 있는 패널"로 보고 넘어가 버리므로 되돌린다
+    // 메시지 ID 없이 남은 project는 다시 찾을 수 없으므로 패널과 함께 되돌린다
     await safeDelete(message);
-    await prisma.project.delete({ where: { id: project.id } }).catch((deleteError: unknown) => {
-      console.error(`[panel] project ${project.id} 되돌리기 실패:`, errorMessage(deleteError));
-    });
+    await deleteProjectQuietly(project.id);
     throw error;
   }
+
+  console.log(`[panel] 패널 게시 - 새 project (guild ${channel.guildId}, channel ${channel.id}, project ${project.id})`);
+  return message;
 }
 
 /** 같은 채널에 패널을 다시 올리고 panelMessageId 갱신 */

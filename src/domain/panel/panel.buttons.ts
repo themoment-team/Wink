@@ -17,6 +17,7 @@ interface PanelButtonDef {
  */
 export const PANEL_BUTTONS = {
   notionConnect: { feature: "notion", action: "connect", label: "Notion 연결", style: ButtonStyle.Primary, emoji: "notion" },
+  notionSettings: { feature: "notion", action: "settings", label: "노션 설정", style: ButtonStyle.Secondary },
   githubConnect: { feature: "github", action: "connect", label: "GitHub 연결", style: ButtonStyle.Success, emoji: "github" },
 
   taskCreate: { feature: "task", action: "create", label: "태스크 생성", style: ButtonStyle.Primary },

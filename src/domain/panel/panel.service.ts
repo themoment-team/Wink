@@ -14,6 +14,7 @@ import {
 } from "discord.js";
 import type { Project } from "../../generated/prisma/client.js";
 import { prisma } from "../../global/db/index.js";
+import { parseCustomId } from "../../global/interaction/index.js";
 import { toBigIntId, toStringId } from "../../global/util/discordId.js";
 import { ensureGuild } from "../guild/index.js";
 import { buildPanelMessage } from "./panel.view.js";
@@ -99,6 +100,26 @@ async function deleteProjectQuietly(projectId: number): Promise<void> {
   });
 }
 
+/** 채널 최근 메시지에서 이 project의 패널(봇이 보냈고 버튼 customId에 project.id가 든 메시지)을 찾는다 */
+async function findPostedPanel(channel: PanelChannel, projectId: number): Promise<Message | null> {
+  const recent = await channel.messages.fetch({ limit: 50, cache: false });
+  const panel = recent.find(
+    (message) =>
+      message.author.id === channel.client.user.id &&
+      message.components.some(
+        (row) =>
+          "components" in row &&
+          row.components.some(
+            (component) =>
+              "customId" in component &&
+              typeof component.customId === "string" &&
+              parseCustomId(component.customId)?.projectId === projectId,
+          ),
+      ),
+  );
+  return panel ?? null;
+}
+
 /**
  * 새 project + 패널 메시지 생성
  * 버튼 customId에 project.id가 필요하므로 project를 먼저 만들고(메시지 ID는 임시값),
@@ -118,8 +139,19 @@ async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
   try {
     message = await channel.send({ ...buildPanelMessage(project), flags: MessageFlags.SuppressNotifications });
   } catch (error) {
-    await deleteProjectQuietly(project.id);
-    throw error;
+    // 디스코드가 요청을 거절했다면(DiscordAPIError) 메시지는 없다.
+    // 타임아웃처럼 결과를 모르면 실제로 올라갔는지 채널에서 확인하고 정한다.
+    const posted =
+      error instanceof DiscordAPIError ? null : await findPostedPanel(channel, project.id).catch(() => undefined);
+    if (posted === undefined) {
+      console.error(`[panel] 패널 전송 결과 확인 실패 - project ${project.id} 보류 (봇 재시작 시 정리)`);
+      throw error;
+    }
+    if (posted === null) {
+      await deleteProjectQuietly(project.id);
+      throw error;
+    }
+    message = posted;
   }
 
   try {

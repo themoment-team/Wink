@@ -33,8 +33,11 @@ vi .env
 
 ```bash
 mkdir -p data secrets
+sudo chown 1000:1000 data   # 컨테이너는 node(uid 1000) 사용자로 실행되어 DB를 쓰려면 필요
 scp github-app.pem <서버>:~/Wink/secrets/   # 로컬 PC에서 실행
 ```
+
+> `data` 폴더를 만들지 않고 실행하면 Docker가 root 소유로 만들어 봇이 DB를 쓰지 못하고 재시작을 반복합니다. 이때는 위 `chown`을 실행한 뒤 다시 시작하세요.
 
 ## 3. 실행
 
@@ -51,7 +54,6 @@ curl http://127.0.0.1:3000/health   # ok
 ```bash
 git pull
 docker compose up -d --build
-docker image prune -f
 ```
 
 ## 5. 자주 쓰는 명령
@@ -65,16 +67,32 @@ docker compose down            # 중지
 
 ## 6. DB 백업
 
-DB는 서버의 `data/wink.db` 하나입니다. 컨테이너를 지워도 남지만, 주기적으로 복사해 두세요.
+DB는 서버의 `data/wink.db` 하나입니다. 컨테이너를 지워도 남지만, 주기적으로 백업해 두세요.
+봇이 쓰는 중인 DB를 그대로 `cp`하면 깨진 사본이 나올 수 있으므로 `sqlite3 .backup`을 사용합니다.
 
 ```bash
-cp data/wink.db backups/wink-$(date +%F).db
+sudo apt install -y sqlite3   # 처음 한 번
+mkdir -p backups
+sqlite3 data/wink.db ".backup backups/wink-$(date +%F).db"
 ```
+
+`sqlite3`를 쓸 수 없다면 봇을 멈춘 뒤 복사하세요.
+
+```bash
+docker compose stop
+cp data/wink.db backups/wink-$(date +%F).db
+docker compose start
+```
+
+- 백업에는 암호화된 노션·GitHub 토큰이 들어 있습니다. `backups/`는 git과 Docker 이미지에서 제외되어 있지만, 서버 밖으로 옮길 때도 주의하세요.
 
 ## 7. OAuth 콜백용 HTTPS (노션·GitHub 연결 기능을 붙일 때)
 
 Express 서버는 서버 내부(`127.0.0.1:3000`)에서만 열려 있습니다.
 노션·GitHub 콜백은 외부 HTTPS 주소가 필요하므로, 도메인을 서버 IP에 연결한 뒤 Caddy로 HTTPS를 붙입니다.
+
+> 아래 명령은 `/etc/caddy/Caddyfile`을 **덮어씁니다.** Caddy를 새로 설치한 서버 기준입니다.
+> 이미 다른 사이트를 Caddy로 운영 중이라면 덮어쓰지 말고, 기존 파일에 아래 `wink.example.com { ... }` 블록만 추가하세요.
 
 ```bash
 sudo apt install -y caddy

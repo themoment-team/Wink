@@ -121,6 +121,25 @@ async function findPostedPanel(channel: PanelChannel, projectId: number): Promis
 }
 
 /**
+ * 패널 전송 결과를 모른 채 남은 보류 project(메시지 ID가 임시값) 정리
+ * 채널에 이 project의 패널이 있으면 메시지 ID를 저장하고, 없으면 project를 지운다.
+ */
+async function resolvePendingProject(channel: PanelChannel, project: Project): Promise<Project | null> {
+  const posted = await findPostedPanel(channel, project.id);
+  if (!posted) {
+    await deleteProjectQuietly(project.id);
+    console.log(`[panel] 보류 project 정리 - 패널 없음 (channel ${channel.id}, project ${project.id})`);
+    return null;
+  }
+  const resolved = await prisma.project.update({
+    where: { id: project.id },
+    data: { panelMessageId: toBigIntId(posted.id) },
+  });
+  console.log(`[panel] 보류 project 복구 (channel ${channel.id}, project ${project.id})`);
+  return resolved;
+}
+
+/**
  * 새 project + 패널 메시지 생성
  * 버튼 customId에 project.id가 필요하므로 project를 먼저 만들고(메시지 ID는 임시값),
  * 버튼까지 완성된 패널을 한 번에 보낸 뒤 메시지 ID를 저장한다.
@@ -202,6 +221,7 @@ async function deleteProjectOfChannel(guildId: string, channelId: bigint): Promi
 /**
  * 기존 project의 패널 확인
  * - 채널이 삭제됐으면: project 정리
+ * - 보류 project면: 채널에서 패널을 찾아 복구하거나 정리
  * - 메시지가 삭제됐으면: 아무것도 안 함 (다시 쓰려면 그 채널에서 /패널)
  * - 메시지가 살아 있으면: redraw일 때만 다시 그림
  */
@@ -210,6 +230,11 @@ async function checkPanel(guild: Guild, project: Project, redraw: boolean): Prom
   if (!channel) {
     await deleteProjectOfChannel(guild.id, project.panelChannelId);
     return false;
+  }
+  if (project.panelMessageId === PENDING_MESSAGE_ID) {
+    const resolved = await resolvePendingProject(channel, project);
+    if (!resolved) return false;
+    project = resolved;
   }
   if (!redraw) return true;
 
@@ -232,7 +257,8 @@ export function postPanel(channel: PanelChannel): Promise<PostPanelResult> {
     if (!(await canPost(channel))) return { kind: "no-permission" };
     await ensureGuild(channel.guildId);
 
-    const existing = await prisma.project.findUnique({ where: { panelChannelId: toBigIntId(channel.id) } });
+    let existing = await prisma.project.findUnique({ where: { panelChannelId: toBigIntId(channel.id) } });
+    if (existing?.panelMessageId === PENDING_MESSAGE_ID) existing = await resolvePendingProject(channel, existing);
     if (existing) {
       const message = await fetchPanelMessage(channel, existing.panelMessageId);
       if (message) return { kind: "exists", url: message.url };
@@ -244,10 +270,10 @@ export function postPanel(channel: PanelChannel): Promise<PostPanelResult> {
 
 /**
  * 봇 시작 시 점검 (ClientReady에서 호출)
- * 꺼져 있는 동안 지워진 패널 채널의 project를 정리한다. 패널은 올리지 않는다.
- * 에러는 로그만 남기고 throw 하지 않는다.
+ * 꺼져 있는 동안 지워진 패널 채널의 project와, 전송 결과를 모른 채 남은 보류 project를 정리한다.
+ * 패널은 새로 올리지 않는다. 에러는 로그만 남기고 throw 하지 않는다.
  */
-export async function cleanupDeletedPanelChannels(client: Client<true>): Promise<void> {
+export async function checkPanelsOnStartup(client: Client<true>): Promise<void> {
   const projects = await prisma.project.findMany({ orderBy: { id: "asc" } }).catch((error: unknown) => {
     console.error("[panel] 시작 점검 실패:", errorMessage(error));
     return [];

@@ -42,6 +42,10 @@ export async function handlePanelCommand(interaction: ChatInputCommandInteractio
       await interaction.deleteReply();
       return;
     }
+    if (result.kind === "pending") {
+      await interaction.editReply("이전 패널이 게시됐는지 확인 중이에요. 잠시 후 /패널을 다시 실행해 주세요.");
+      return;
+    }
     await interaction.editReply(
       result.kind === "exists"
         ? `이 채널에는 이미 패널이 있어요.\n${result.url}`

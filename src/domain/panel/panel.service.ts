@@ -23,6 +23,8 @@ export type PanelChannel = TextChannel | NewsChannel;
 
 /** 패널 전송 전 project의 panelMessageId (디스코드 메시지 ID는 0이 될 수 없음) */
 const PENDING_MESSAGE_ID = 0n;
+const pendingRecoveryDelayMs = 60_000;
+const panelSearchClockToleranceMs = 5_000;
 
 const REQUIRED_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -100,34 +102,50 @@ async function deleteProjectQuietly(projectId: number): Promise<void> {
   });
 }
 
-/** 채널 최근 메시지에서 이 project의 패널(봇이 보냈고 버튼 customId에 project.id가 든 메시지)을 찾는다 */
-async function findPostedPanel(channel: PanelChannel, projectId: number): Promise<Message | null> {
-  const recent = await channel.messages.fetch({ limit: 50, cache: false });
-  const panel = recent.find(
-    (message) =>
-      message.author.id === channel.client.user.id &&
-      message.components.some(
-        (row) =>
-          "components" in row &&
-          row.components.some(
-            (component) =>
-              "customId" in component &&
-              typeof component.customId === "string" &&
-              parseCustomId(component.customId)?.projectId === projectId,
-          ),
-      ),
-  );
-  return panel ?? null;
+/** 프로젝트 생성 시점까지 조회해 최근 메시지 밖으로 밀려난 패널도 찾는다. */
+async function findPostedPanel(channel: PanelChannel, project: Project): Promise<Message | null> {
+  const earliestTimestamp = project.createdAt.getTime() - panelSearchClockToleranceMs;
+  let before: string | undefined;
+  for (;;) {
+    const batch = await channel.messages.fetch({ limit: 50, cache: false, ...(before ? { before } : {}) });
+    const panel = batch.find(
+      (message) =>
+        message.author.id === channel.client.user.id &&
+        message.components.some(
+          (row) =>
+            "components" in row &&
+            row.components.some(
+              (component) =>
+                "customId" in component &&
+                typeof component.customId === "string" &&
+                parseCustomId(component.customId)?.projectId === project.id,
+            ),
+        ),
+    );
+    if (panel) return panel;
+
+    // API 결과의 순서에 의존하지 않고 가장 오래된 메시지를 다음 커서로 사용한다.
+    if (!batch.size) return null;
+    const oldest = batch.reduce((previous, message) =>
+      BigInt(message.id) < BigInt(previous.id) ? message : previous);
+    if (oldest.createdTimestamp < earliestTimestamp) return null;
+    if (before && BigInt(oldest.id) >= BigInt(before)) {
+      throw new Error("패널 메시지 조회 커서가 이동하지 않았습니다.");
+    }
+    before = oldest.id;
+  }
 }
+
 
 /**
  * 패널 전송 결과를 모른 채 남은 보류 project(메시지 ID가 임시값) 정리
- * 채널에 이 project의 패널이 있으면 메시지 ID를 저장하고, 없으면 project를 지운다.
+ * 메시지를 복구하거나, 전송 결과가 아직 불확실하면 보류 상태를 유지한다.
  */
 async function resolvePendingProject(channel: PanelChannel, project: Project): Promise<Project | null> {
-  const posted = await findPostedPanel(channel, project.id);
+  const posted = await findPostedPanel(channel, project);
   if (!posted) {
-    await deleteProjectQuietly(project.id);
+    if (Date.now() - project.createdAt.getTime() < pendingRecoveryDelayMs) return project;
+    await prisma.project.delete({ where: { id: project.id } });
     console.log(`[panel] 보류 project 정리 - 패널 없음 (channel ${channel.id}, project ${project.id})`);
     return null;
   }
@@ -158,16 +176,16 @@ async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
   try {
     message = await channel.send({ ...buildPanelMessage(project), flags: MessageFlags.SuppressNotifications });
   } catch (error) {
-    // 디스코드가 요청을 거절했다면(DiscordAPIError) 메시지는 없다.
-    // 타임아웃처럼 결과를 모르면 실제로 올라갔는지 채널에서 확인하고 정한다.
-    const posted =
-      error instanceof DiscordAPIError ? null : await findPostedPanel(channel, project.id).catch(() => undefined);
-    if (posted === undefined) {
-      console.error(`[panel] 패널 전송 결과 확인 실패 - project ${project.id} 보류 (봇 재시작 시 정리)`);
+    // 확실한 클라이언트 오류만 게시 실패로 확정한다. 서버 오류와 타임아웃은 늦게 반영될 수 있다.
+    if (error instanceof DiscordAPIError && error.status >= 400 && error.status < 500 &&
+        error.status !== 408 && error.status !== 429) {
+      await deleteProjectQuietly(project.id);
       throw error;
     }
-    if (posted === null) {
-      await deleteProjectQuietly(project.id);
+
+    const posted = await findPostedPanel(channel, project).catch(() => null);
+    if (!posted) {
+      console.warn(`[panel] 패널 전송 결과 미확인 - project ${project.id} 보류`);
       throw error;
     }
     message = posted;
@@ -181,6 +199,7 @@ async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
     const removed = await message.delete().then(
       () => true,
       (deleteError: unknown) => {
+        if (isUnknown(deleteError, RESTJSONErrorCodes.UnknownMessage)) return true;
         console.error(`[panel] 메시지 삭제 실패 (message ${message.id}):`, errorMessage(deleteError));
         return false;
       },
@@ -233,7 +252,7 @@ async function checkPanel(guild: Guild, project: Project, redraw: boolean): Prom
   }
   if (project.panelMessageId === PENDING_MESSAGE_ID) {
     const resolved = await resolvePendingProject(channel, project);
-    if (!resolved) return false;
+    if (!resolved || resolved.panelMessageId === PENDING_MESSAGE_ID) return false;
     project = resolved;
   }
   if (!redraw) return true;
@@ -246,7 +265,7 @@ async function checkPanel(guild: Guild, project: Project, redraw: boolean): Prom
 
 export type PostPanelResult =
   | { kind: "created" | "restored" | "exists"; url: string }
-  | { kind: "no-permission" };
+  | { kind: "no-permission" | "pending" };
 
 /**
  * 이 채널에 패널 올리기 (/패널에서 호출)
@@ -259,6 +278,7 @@ export function postPanel(channel: PanelChannel): Promise<PostPanelResult> {
 
     let existing = await prisma.project.findUnique({ where: { panelChannelId: toBigIntId(channel.id) } });
     if (existing?.panelMessageId === PENDING_MESSAGE_ID) existing = await resolvePendingProject(channel, existing);
+    if (existing?.panelMessageId === PENDING_MESSAGE_ID) return { kind: "pending" };
     if (existing) {
       const message = await fetchPanelMessage(channel, existing.panelMessageId);
       if (message) return { kind: "exists", url: message.url };

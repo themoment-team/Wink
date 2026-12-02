@@ -5,6 +5,7 @@ import type {
   ListDatabaseViewsResponse,
   PropertyConfigurationRequest,
 } from "@notionhq/client";
+import { APIErrorCode } from "@notionhq/client";
 
 type Tokens = {
   access_token: string;
@@ -19,11 +20,15 @@ type Page = {
 };
 
 export class NotionApiError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly code?: APIErrorCode | "missing_version") {
     super(`Notion API 요청 실패 (${status})`);
   }
 }
 
+export class UnidentifiedTaskBoardError extends Error {}
+
+// SDK 기본 버전과 별개로, 보드 뷰 API가 지원되는 버전을 고정한다.
+const notionApiVersion = "2026-03-11";
 const templateTitle = "테스크";
 const decisionOptions = [
   { name: "결정전(논의가 안됨)", color: "yellow", highlight: "yellow_background", group: "To-do" },
@@ -140,31 +145,39 @@ export class NotionClient {
     };
   }
 
-  async createTemplate(token: string, pageId: string, projectKey: string) {
+  async createTemplate(token: string, pageId: string, projectKey: string, allowNewBoard = false) {
     const auth = `Bearer ${token}`;
     const marker = `Wink 프로젝트 ID ${projectKey}`;
     // 준비 중인 페이지는 제목으로, 완성된 페이지는 DB 설명에 넣은 식별자로 재사용한다.
     const pendingTitle = `테스크 설정 중 · ${projectKey}`;
     let templatePageId: string | undefined;
     let database: Template | undefined;
+    let unidentifiedBoard = false;
+    let completePage = false;
     for await (const block of this.children(auth, pageId)) {
       if (block.type !== "child_page") continue;
       if (block.child_page?.title === templateTitle) {
-        const existing = await this.findTaskDatabase(auth, block.id);
-        if (existing?.description?.at(-1)?.plain_text === marker) {
-          return { templatePageId: block.id, databaseId: existing.id };
+        const candidate = await this.findTaskDatabase(auth, block.id, marker);
+        if (candidate.identified && candidate.database) {
+          templatePageId = block.id;
+          database = candidate.database;
+          completePage = true;
+          break;
         }
+        unidentifiedBoard ||= candidate.hasDatabase;
       }
       if (block.child_page?.title === pendingTitle) templatePageId = block.id;
     }
-    if (templatePageId) {
-      database = await this.findTaskDatabase(auth, templatePageId);
-    } else {
+    if (templatePageId && !completePage) {
+      database = (await this.findTaskDatabase(auth, templatePageId, marker)).database;
+    }
+    if (!templatePageId) {
+      if (unidentifiedBoard && !allowNewBoard) throw new UnidentifiedTaskBoardError();
       const page = await this.request<{ id: string }>("/pages", auth, {
         parent: { type: "page_id", page_id: pageId },
         icon: { type: "emoji", emoji: "🔥" },
         properties: { title: { type: "title", title: [text(pendingTitle)] } },
-        children: guideBlocks(),
+        children: [...guideBlocks(), paragraph(text(marker))],
       });
       templatePageId = page.id;
     }
@@ -185,25 +198,41 @@ export class NotionClient {
         },
       },
     });
-    if (!existingDatabase || !(await this.hasBoard(auth, database.id, "보드"))) {
-      await this.createBoard(auth, database);
+    const dataSourceId = database.data_sources.length === 1 ? database.data_sources[0]?.id : undefined;
+    if (!dataSourceId) throw new Error("테스크 데이터베이스의 데이터 소스를 하나로 확인할 수 없습니다.");
+    if (!existingDatabase || !(await this.hasBoard(auth, database.id, dataSourceId))) {
+      await this.createBoard(auth, database.id, dataSourceId);
     }
 
-    await this.request(`/pages/${templatePageId}`, auth, {
-      properties: { title: { type: "title", title: [text(templateTitle)] } },
-    }, "PATCH");
-    return { templatePageId, databaseId: database.id };
+    if (!completePage) {
+      await this.request(`/pages/${templatePageId}`, auth, {
+        properties: { title: { type: "title", title: [text(templateTitle)] } },
+      }, "PATCH");
+    }
+    return { templatePageId, databaseId: database.id, dataSourceId };
   }
 
-  private async findTaskDatabase(auth: string, pageId: string): Promise<Template | undefined> {
+  private async findTaskDatabase(auth: string, pageId: string, marker: string) {
+    const candidates: Template[] = [];
+    let hasPageMarker = false;
     for await (const block of this.children(auth, pageId)) {
+      if (block.type === "paragraph") {
+        hasPageMarker ||= block.paragraph?.rich_text.map(({ plain_text }) => plain_text).join("") === marker;
+      }
       if (block.type === "child_database" && block.child_database?.title === templateTitle) {
-        return this.request<Template>(`/databases/${block.id}`, auth);
+        candidates.push(await this.request<Template>(`/databases/${block.id}`, auth));
       }
     }
+    const marked = candidates.find((candidate) => candidate.description?.some(({ plain_text }) => plain_text === marker));
+    const onlyDatabase = candidates.length === 1 ? candidates[0] : undefined;
+    return {
+      database: marked ?? onlyDatabase,
+      identified: Boolean(marked || (hasPageMarker && onlyDatabase)),
+      hasDatabase: candidates.length > 0,
+    };
   }
 
-  private async hasBoard(auth: string, databaseId: string, name?: string): Promise<boolean> {
+  private async hasBoard(auth: string, databaseId: string, dataSourceId: string): Promise<boolean> {
     let cursor: string | null = null;
     do {
       const query = new URLSearchParams({ database_id: databaseId });
@@ -211,16 +240,14 @@ export class NotionClient {
       const page: ListDatabaseViewsResponse = await this.request(`/views?${query}`, auth);
       for (const reference of page.results) {
         const view = await this.request<GetViewResponse>(`/views/${reference.id}`, auth);
-        if (view.type === "board" && (!name || ("name" in view && view.name === name))) return true;
+        if (view.type === "board" && "data_source_id" in view && view.data_source_id === dataSourceId) return true;
       }
       cursor = page.next_cursor;
     } while (cursor);
     return false;
   }
 
-  private async createBoard(auth: string, database: Template): Promise<void> {
-    const dataSourceId = database.data_sources[0]?.id;
-    if (!dataSourceId) throw new Error("Notion 데이터 소스를 확인할 수 없습니다.");
+  private async createBoard(auth: string, databaseId: string, dataSourceId: string): Promise<void> {
     const source = await this.request<Pick<DataSourceObjectResponse, "properties">>(
       `/data_sources/${dataSourceId}`, auth,
     );
@@ -239,7 +266,7 @@ export class NotionClient {
     } as const;
 
     const view: CreateViewParameters = {
-      database_id: database.id,
+      database_id: databaseId,
       data_source_id: dataSourceId,
       name: "보드",
       type: "board",
@@ -277,14 +304,19 @@ export class NotionClient {
       method,
       headers: {
         Authorization: authorization,
-        "Notion-Version": "2026-03-11",
+        "Notion-Version": notionApiVersion,
         "Content-Type": "application/json",
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(15_000),
       redirect: "error",
     });
-    if (!response.ok) throw new NotionApiError(response.status);
+    if (!response.ok) {
+      // 응답 메시지에는 사용자 입력이 포함될 수 있어 공식 오류 코드만 전달한다.
+      const error = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
+      const code = error?.code === "missing_version" ? error.code : Object.values(APIErrorCode).find((value) => value === error?.code);
+      throw new NotionApiError(response.status, code);
+    }
     return await response.json() as T;
   }
 }
@@ -300,4 +332,5 @@ type Block = {
   type: string;
   child_page?: { title: string };
   child_database?: { title: string };
+  paragraph?: { rich_text: { plain_text: string }[] };
 };

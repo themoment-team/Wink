@@ -18,7 +18,7 @@ import { decrypt, encrypt } from "../../global/util/crypto.js";
 import { toBigIntId } from "../../global/util/discordId.js";
 import type { NotionConnection, Project } from "../../generated/prisma/client.js";
 import { refreshPanel } from "../panel/index.js";
-import { NotionApiError, NotionClient } from "./notion.client.js";
+import { NotionApiError, NotionClient, UnidentifiedTaskBoardError } from "./notion.client.js";
 
 const sessionLifetime = 10 * 60_000;
 const expired = "노션 연결 요청이 만료됐어요. 패널에서 다시 시작해 주세요.";
@@ -32,9 +32,11 @@ function setupFailure(error: unknown, stage: string): string {
     return "Wink 데이터베이스 업데이트가 필요해요. 봇 운영자에게 알려 주세요.";
   }
   if (error instanceof NotionApiError) {
-    console.warn(`[notion] ${stage}: Notion API ${error.status}`);
-    if (error.status === 401) return "노션 인증이 유효하지 않아요. 봇 운영자에게 연결 상태 확인을 요청해 주세요.";
+    console.warn(`[notion] ${stage}: Notion API ${error.status}${error.code ? ` (${error.code})` : ""}`);
+    if (error.status === 401) return "노션 인증이 만료됐어요. 패널에서 연결을 다시 시작해 주세요.";
     if (error.status === 403 || error.status === 404) return "Wink가 노션 페이지나 데이터베이스를 열 수 없어요. Notion에서 접근 권한을 확인해 주세요.";
+    if (error.status === 429) return "노션 요청이 많아요. 잠시 후 다시 시도해 주세요.";
+    if (error.code === "invalid_request_url" || error.code === "missing_version") return "Wink의 노션 API 설정을 확인해 주세요.";
   } else {
     console.warn(`[notion] ${stage}: ${error instanceof Error ? error.name : "unknown error"}`);
   }
@@ -53,6 +55,7 @@ interface SetupSession {
   next: string | null;
   pages: Map<string, string>;
   pagePath: { id: string; title: string }[];
+  newBoardConfirmation?: string;
   confirmingDisconnect?: boolean;
   busy: boolean;
   authorizing?: boolean;
@@ -84,8 +87,8 @@ function setupButton(session: SetupSession, action: string, label: string): Butt
   return new ButtonBuilder().setCustomId(setupId(session, action)).setLabel(label).setStyle(ButtonStyle.Secondary);
 }
 
-function usePageAction(pageId: string): string {
-  return `usePage${pageId.replaceAll("-", "")}`;
+function usePageAction(pageId: string, confirmNewBoard = false): string {
+  return `${confirmNewBoard ? "newBoard" : "usePage"}${pageId.replaceAll("-", "")}`;
 }
 
 function buttonRow(...buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder> {
@@ -94,6 +97,23 @@ function buttonRow(...buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder>
 
 function displayTitle(title: string, maxLength: number): string {
   return title.replace(/\s+/g, " ").trim().slice(0, maxLength) || "제목 없음";
+}
+
+async function requestAuthorization(interaction: MessageComponentInteraction, session: SetupSession, reauthorize: boolean) {
+  if (!session.client) return;
+  session.state = await createState("notion", session.project.guildId.toString(), interaction.user.id);
+  const link = new ButtonBuilder().setStyle(ButtonStyle.Link)
+    .setLabel("노션에서 허용하기").setURL(session.client.authorizationUrl(session.state).href);
+  await interaction.editReply({
+    content: reauthorize
+      ? "현재 연결된 노션 워크스페이스를 다시 인증해 주세요."
+      : "아래 버튼을 눌러 노션에서 연결을 허용해 주세요.",
+    components: [buttonRow(link, setupButton(session, "cancel", "취소"))],
+  });
+  delete session.connection;
+  delete session.newBoardConfirmation;
+  session.pagePath = [];
+  session.pages.clear();
 }
 
 async function showPages(
@@ -109,9 +129,16 @@ async function showPages(
   }
   const token = decrypt(connection.accessToken);
   const currentPage = pagePath.at(-1);
-  const result = currentPage
-    ? await session.client.childPages(token, currentPage.id, cursors.at(-1))
-    : await session.client.pages(token, cursors.at(-1));
+  let result;
+  try {
+    result = currentPage
+      ? await session.client.childPages(token, currentPage.id, cursors.at(-1))
+      : await session.client.pages(token, cursors.at(-1));
+  } catch (error) {
+    if (!(error instanceof NotionApiError) || error.status !== 401) throw error;
+    await requestAuthorization(interaction, session, true);
+    return;
+  }
   const changing = session.project.notionDatabaseId !== null;
   const components: (ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>)[] = [];
   if (result.pages.length) {
@@ -155,6 +182,7 @@ async function showPages(
     allowedMentions: { parse: [] },
   });
   session.cursors = cursors;
+  delete session.newBoardConfirmation;
   session.pagePath = pagePath;
   session.next = result.cursor;
   session.pages = new Map(result.pages.map((page) => [page.id, page.title]));
@@ -195,6 +223,7 @@ async function startSetup(interaction: ButtonInteraction, project: Project, sett
         content: "이 패널의 노션 연결을 변경하거나 해제할 수 있어요.",
         components: [buttonRow(
           setupButton(session, "change", "페이지 변경"),
+          ...(client ? [setupButton(session, "reauthorize", "노션 다시 인증")] : []),
           setupButton(session, "disconnect", "연결 해제"),
           setupButton(session, "cancel", "취소"),
         )],
@@ -208,13 +237,7 @@ async function startSetup(interaction: ButtonInteraction, project: Project, sett
       return;
     }
 
-    session.state = await createState("notion", project.guildId.toString(), interaction.user.id);
-    const link = new ButtonBuilder().setStyle(ButtonStyle.Link)
-      .setLabel("노션에서 허용하기").setURL(client.authorizationUrl(session.state).href);
-    await interaction.editReply({
-      content: "아래 버튼을 눌러 노션에서 연결을 허용해 주세요. 링크는 10분 동안 쓸 수 있어요.",
-      components: [buttonRow(link, setupButton(session, "cancel", "취소"))],
-    });
+    await requestAuthorization(interaction, session, false);
   } catch (error) {
     sessions.delete(project.id);
     if (!interaction.deferred) throw error;
@@ -226,7 +249,10 @@ async function startSetup(interaction: ButtonInteraction, project: Project, sett
 
 async function finishSetup(interaction: ButtonInteraction, session: SetupSession, action: string): Promise<void> {
   const selectedPage = session.pagePath.at(-1);
-  if (!selectedPage || action !== usePageAction(selectedPage.id) || !session.client || !session.connection || session.confirmingDisconnect) {
+  const allowNewBoard = selectedPage !== undefined && session.newBoardConfirmation === selectedPage.id &&
+    action === usePageAction(selectedPage.id, true);
+  if (!selectedPage || (!allowNewBoard && action !== usePageAction(selectedPage.id)) ||
+      !session.client || !session.connection || session.confirmingDisconnect) {
     await interaction.followUp({ ...privateReply, content: "현재 목록에서 노션 페이지를 다시 골라 주세요." });
     return;
   }
@@ -243,15 +269,42 @@ async function finishSetup(interaction: ButtonInteraction, session: SetupSession
     return;
   }
 
-  const template = await session.client.createTemplate(
-    decrypt(session.connection.accessToken), pageId, `${guildId}:${id}`,
-  );
-  const { count } = await prisma.project.updateMany({
-    where,
-    data: { notionPageId: pageId, notionDatabaseId: template.databaseId },
-  });
+  let template;
+  try {
+    template = await session.client.createTemplate(
+      decrypt(session.connection.accessToken), pageId, `${guildId}:${id}`, allowNewBoard,
+    );
+  } catch (error) {
+    if (error instanceof NotionApiError && error.status === 401) {
+      await requestAuthorization(interaction, session, true);
+      return;
+    }
+    if (!(error instanceof UnidentifiedTaskBoardError)) throw error;
+    await interaction.editReply({
+      content: "이 위치에 기존 테스크 보드가 있어요. 이 프로젝트의 보드인지 확인할 수 없어서 새 보드를 만들기 전에 확인이 필요해요.",
+      components: [buttonRow(
+        setupButton(session, usePageAction(pageId, true), "새 보드 만들기").setStyle(ButtonStyle.Primary),
+        setupButton(session, "pages", "목록으로 돌아가기"),
+        setupButton(session, "cancel", "취소"),
+      )],
+    });
+    session.newBoardConfirmation = pageId;
+    return;
+  }
+  let updated = false;
+  try {
+    const { count } = await prisma.project.updateMany({
+      where,
+      data: { notionPageId: pageId, notionDatabaseId: template.databaseId, notionDataSourceId: template.dataSourceId },
+    });
+    updated = count > 0;
+  } finally {
+    if (!updated) {
+      console.warn(`[notion] project ${id} 연결 저장 실패 (page ${template.templatePageId}, database ${template.databaseId})`);
+    }
+  }
   sessions.delete(id);
-  if (!count) {
+  if (!updated) {
     await interaction.editReply({ content: expired, components: [] });
     return;
   }
@@ -271,14 +324,14 @@ async function finishSetup(interaction: ButtonInteraction, session: SetupSession
   }
 }
 
-function projectLinkSnapshot({ id, guildId, panelMessageId, notionPageId, notionDatabaseId }: Project) {
-  return { id, guildId, panelMessageId, notionPageId, notionDatabaseId };
+function projectLinkSnapshot({ id, guildId, notionPageId, notionDatabaseId }: Project) {
+  return { id, guildId, notionPageId, notionDatabaseId };
 }
 
 async function disconnectProject(interaction: MessageComponentInteraction, session: SetupSession): Promise<void> {
   const { count } = await prisma.project.updateMany({
     where: projectLinkSnapshot(session.project),
-    data: { notionPageId: null, notionDatabaseId: null },
+    data: { notionPageId: null, notionDatabaseId: null, notionDataSourceId: null },
   });
   sessions.delete(session.project.id);
   if (!count) {
@@ -305,7 +358,10 @@ registerHandler("notion", async (interaction, action, _projectId, project) => {
   }
 
   const separator = action.indexOf("-");
-  if (separator === -1) return;
+  if (separator === -1) {
+    await interaction.reply({ ...privateReply, content: expired });
+    return;
+  }
   const step = action.slice(0, separator);
   const session = activeSession(project.id);
   if (!session || session.id !== action.slice(separator + 1) || session.interaction.user.id !== interaction.user.id) {
@@ -320,10 +376,15 @@ registerHandler("notion", async (interaction, action, _projectId, project) => {
   session.busy = true;
   try {
     await interaction.deferUpdate();
-    if (session.confirmingDisconnect && step !== "cancel" && step !== "confirmDisconnect") return;
+    if (session.confirmingDisconnect && step !== "cancel" && step !== "confirmDisconnect") {
+      await interaction.followUp({ ...privateReply, content: "현재 화면에서 연결 해제를 확인하거나 취소해 주세요." });
+      return;
+    }
     if (step === "cancel") {
       sessions.delete(project.id);
       await interaction.editReply({ content: "노션 연결 설정을 취소했어요.", components: [] });
+    } else if (step === "reauthorize" && session.client && interaction.isButton()) {
+      await requestAuthorization(interaction, session, true);
     } else if (step === "change" && session.project.notionDatabaseId !== null) {
       session.confirmingDisconnect = false;
       const connection = await prisma.notionConnection.findUnique({ where: { guildId: project.guildId } });
@@ -353,12 +414,19 @@ registerHandler("notion", async (interaction, action, _projectId, project) => {
       await showPages(interaction, session, session.cursors.slice(0, -1));
     } else if (step === "up" && !session.confirmingDisconnect && session.pagePath.length) {
       await showPages(interaction, session, [undefined], session.pagePath.slice(0, -1));
-    } else if (step === "pick" && !session.confirmingDisconnect && interaction.isStringSelectMenu() && interaction.values[0]) {
+    } else if (step === "pick" && interaction.isStringSelectMenu()) {
       const id = interaction.values[0];
-      const title = session.pages.get(id);
-      if (title) await showPages(interaction, session, [undefined], [...session.pagePath, { id, title }]);
-    } else if (step.startsWith("usePage") && interaction.isButton()) {
+      const title = id && session.pages.get(id);
+      if (id && title !== undefined) {
+        await showPages(interaction, session, [undefined], [...session.pagePath, { id, title }]);
+      } else {
+        await interaction.followUp({ ...privateReply, content: "현재 목록에서 노션 페이지를 다시 골라 주세요." });
+      }
+    } else if ((step.startsWith("usePage") || step.startsWith("newBoard")) && interaction.isButton()) {
       await finishSetup(interaction, session, step);
+    } else {
+      console.warn(`[notion] 현재 설정 화면에서 처리할 수 없는 요청 (project ${project.id})`);
+      await interaction.followUp({ ...privateReply, content: "현재 화면에서 다시 선택해 주세요." });
     }
   } catch (error) {
     await interaction.followUp({ ...privateReply, content: setupFailure(error, "panel action") });
@@ -392,22 +460,34 @@ registerRoute(notionCallbackPath, async (req, res) => {
   session.authorizing = true;
   try {
     const tokens = await session.client.exchange(code);
-    const project = await prisma.project.findUnique({ where: { id, guildId } });
-    if (!project || project.notionDatabaseId !== null) throw new Error("노션 연결을 시작한 패널이 변경됐어요.");
+    if (!(await prisma.project.findFirst({ where: projectLinkSnapshot(session.project) }))) {
+      throw new Error("노션 연결을 시작한 프로젝트가 변경됐어요.");
+    }
+    const credentials = {
+      accessToken: encrypt(tokens.access_token),
+      workspaceName: tokens.workspace_name || "Notion",
+      connectedBy: toBigIntId(session.interaction.user.id),
+    };
     const connection = await prisma.notionConnection.upsert({
       where: { guildId },
       create: {
         guildId,
-        accessToken: encrypt(tokens.access_token),
         workspaceId: tokens.workspace_id,
-        workspaceName: tokens.workspace_name || "Notion",
-        connectedBy: toBigIntId(session.interaction.user.id),
+        ...credentials,
       },
       update: {},
     });
-    if (connection.workspaceId !== tokens.workspace_id) throw new Error("서버에 연결된 노션 워크스페이스가 있어요.");
-    session.connection = connection;
-    session.expiresAt = Date.now() + sessionLifetime;
+    if (connection.workspaceId !== tokens.workspace_id) {
+      sessions.delete(id);
+      const message = "이미 다른 노션 워크스페이스가 연결되어 있어요. 기존 워크스페이스로 다시 인증해 주세요.";
+      sendResultPage(res, { success: false, title: "노션 연결 실패", message });
+      await session.interaction.editReply({ content: message, components: [] }).catch(() => undefined);
+      return;
+    }
+    session.connection = await prisma.notionConnection.update({
+      where: { id: connection.id, workspaceId: tokens.workspace_id },
+      data: { ...credentials, connectedAt: new Date() },
+    });
   } catch (error) {
     sessions.delete(id);
     const message = setupFailure(error, "OAuth callback");
@@ -416,6 +496,11 @@ registerRoute(notionCallbackPath, async (req, res) => {
     return;
   }
 
+  if (session.expiresAt <= Date.now()) {
+    sessions.delete(id);
+    sendResultPage(res, { success: true, title: "노션 인증 완료", message: expired });
+    return;
+  }
   sendResultPage(res, { success: true, title: "노션 연결 완료", message: "디스코드로 돌아가세요." });
   try {
     await showPages(session.interaction, session, [undefined], []);

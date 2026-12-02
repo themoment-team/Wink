@@ -11,3 +11,9 @@ dist/
 *.db
 *.db-journal
 *.pem
+
+# 서버 배포용 데이터 / 키
+/data/
+/secrets/
+/scripts/
+/backups/

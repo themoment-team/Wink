@@ -1,0 +1,15 @@
+node_modules
+dist
+src/generated
+.git
+.idea
+.env
+.env.*
+*.db
+*.db-journal
+*.pem
+data
+secrets
+scripts
+docs
+backups

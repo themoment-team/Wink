@@ -147,3 +147,50 @@ export async function createIssue(
   }
   return created;
 }
+
+export interface IssueSummary {
+  number: number;
+  title: string;
+  url: string;
+  /** 담당자 GitHub 로그인 목록 (없으면 빈 배열) */
+  assignees: string[];
+}
+
+/** 이슈 목록에 보여줄 최근 이슈 개수 */
+export const ISSUE_LIST_LIMIT = 5;
+
+/**
+ * 저장소의 열린 이슈 중 최근에 만들어진 ISSUE_LIST_LIMIT개를 최신순으로 반환한다. 풀 리퀘스트는 빠진다.
+ * installationId와 fullName은 createIssue와 마찬가지로 같은 project 레코드에서 함께 가져온다.
+ */
+export async function listIssues(installationId: bigint, fullName: string): Promise<IssueSummary[]> {
+  const { owner, repo } = splitFullName(fullName);
+  const octokit = await getInstallationOctokit(installationId);
+  // 풀 리퀘스트가 섞여 오므로 한 페이지를 넉넉히 받고, 모자라면 다음 페이지를 본다
+  const perPage = 30;
+  // 페이지를 넘기는 중에 이슈가 추가되면 같은 이슈가 두 번 올 수 있어 번호로 모은다
+  const issues = new Map<number, IssueSummary>();
+  for (let page = 1; issues.size < ISSUE_LIST_LIMIT; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+      owner,
+      repo,
+      state: "open",
+      sort: "created",
+      direction: "desc",
+      per_page: perPage,
+      page,
+    });
+    for (const issue of data) {
+      // 이 API는 풀 리퀘스트도 이슈로 돌려준다
+      if (issue.pull_request) continue;
+      issues.set(issue.number, {
+        number: issue.number,
+        title: issue.title,
+        url: issue.html_url,
+        assignees: (issue.assignees ?? []).map((user) => user.login),
+      });
+    }
+    if (data.length < perPage) break;
+  }
+  return [...issues.values()].slice(0, ISSUE_LIST_LIMIT);
+}

@@ -4,6 +4,7 @@ import {
   MessageFlags,
   PermissionFlagsBits,
   RESTJSONErrorCodes,
+  SnowflakeUtil,
   type Client,
   type Guild,
   type GuildBasedChannel,
@@ -38,6 +39,14 @@ function errorMessage(error: unknown): string {
 /** 채널/메시지가 실제로 삭제된 경우만 true (일시적인 오류를 삭제로 착각해 project를 지우지 않도록) */
 function isUnknown(error: unknown, code: RESTJSONErrorCodes): boolean {
   return error instanceof DiscordAPIError && error.code === code;
+}
+
+/**
+ * 디스코드가 요청을 확실히 거절했으면 true (권한 없음 등 → 메시지가 만들어지지 않음)
+ * 408(시간 초과)·429(요청 과다)·5xx는 일시적일 수 있어 실제로 처리됐는지 알 수 없으므로 제외한다.
+ */
+function isDefiniteRejection(error: unknown): boolean {
+  return error instanceof DiscordAPIError && error.status < 500 && error.status !== 408 && error.status !== 429;
 }
 
 // 서버별 직렬 실행
@@ -100,24 +109,43 @@ async function deleteProjectQuietly(projectId: number): Promise<void> {
   });
 }
 
-/** 채널 최근 메시지에서 이 project의 패널(봇이 보냈고 버튼 customId에 project.id가 든 메시지)을 찾는다 */
-async function findPostedPanel(channel: PanelChannel, projectId: number): Promise<Message | null> {
-  const recent = await channel.messages.fetch({ limit: 50, cache: false });
-  const panel = recent.find(
-    (message) =>
-      message.author.id === channel.client.user.id &&
-      message.components.some(
-        (row) =>
-          "components" in row &&
-          row.components.some(
-            (component) =>
-              "customId" in component &&
-              typeof component.customId === "string" &&
-              parseCustomId(component.customId)?.projectId === projectId,
-          ),
-      ),
+function isPanelOf(message: Message, projectId: number): boolean {
+  return (
+    message.author.id === message.client.user.id &&
+    message.components.some(
+      (row) =>
+        "components" in row &&
+        row.components.some(
+          (component) =>
+            "customId" in component &&
+            typeof component.customId === "string" &&
+            parseCustomId(component.customId)?.projectId === projectId,
+        ),
+    )
   );
-  return panel ?? null;
+}
+
+/** 패널은 project 생성 직후 전송되므로 생성 시각 앞뒤 이 범위만 찾는다 (컴퓨터 시계 오차 포함) */
+const PANEL_SEARCH_WINDOW_MS = 60 * 1000;
+
+/**
+ * 이 project의 패널(봇이 보냈고 버튼 customId에 project.id가 든 메시지)을 찾는다.
+ * "최근 N개"가 아니라 project 생성 시각 직후 메시지를 보므로, 그 뒤에 채팅이 많이 쌓여도 놓치지 않는다.
+ */
+async function findPostedPanel(channel: PanelChannel, project: Project): Promise<Message | null> {
+  const createdAt = project.createdAt.getTime();
+  let after = SnowflakeUtil.generate({ timestamp: createdAt - PANEL_SEARCH_WINDOW_MS }).toString();
+
+  for (;;) {
+    const page = await channel.messages.fetch({ after, limit: 100, cache: false });
+    const panel = page.find((message) => isPanelOf(message, project.id));
+    if (panel) return panel;
+    if (page.size < 100) return null; // 채널 끝까지 봤음
+
+    const newest = page.reduce((a, b) => (a.createdTimestamp > b.createdTimestamp ? a : b));
+    if (newest.createdTimestamp > createdAt + PANEL_SEARCH_WINDOW_MS) return null; // 전송 시각 범위를 지남
+    after = newest.id;
+  }
 }
 
 /**
@@ -125,7 +153,7 @@ async function findPostedPanel(channel: PanelChannel, projectId: number): Promis
  * 채널에 이 project의 패널이 있으면 메시지 ID를 저장하고, 없으면 project를 지운다.
  */
 async function resolvePendingProject(channel: PanelChannel, project: Project): Promise<Project | null> {
-  const posted = await findPostedPanel(channel, project.id);
+  const posted = await findPostedPanel(channel, project);
   if (!posted) {
     await deleteProjectQuietly(project.id);
     console.log(`[panel] 보류 project 정리 - 패널 없음 (channel ${channel.id}, project ${project.id})`);
@@ -158,10 +186,11 @@ async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
   try {
     message = await channel.send({ ...buildPanelMessage(project), flags: MessageFlags.SuppressNotifications });
   } catch (error) {
-    // 디스코드가 요청을 거절했다면(DiscordAPIError) 메시지는 없다.
+    // 디스코드가 요청을 확실히 거절했다면 메시지는 없다.
     // 타임아웃처럼 결과를 모르면 실제로 올라갔는지 채널에서 확인하고 정한다.
-    const posted =
-      error instanceof DiscordAPIError ? null : await findPostedPanel(channel, project.id).catch(() => undefined);
+    const posted = isDefiniteRejection(error)
+      ? null
+      : await findPostedPanel(channel, project).catch(() => undefined);
     if (posted === undefined) {
       console.error(`[panel] 패널 전송 결과 확인 실패 - project ${project.id} 보류 (봇 재시작 시 정리)`);
       throw error;
@@ -181,6 +210,7 @@ async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
     const removed = await message.delete().then(
       () => true,
       (deleteError: unknown) => {
+        if (isUnknown(deleteError, RESTJSONErrorCodes.UnknownMessage)) return true; // 이미 지워짐
         console.error(`[panel] 메시지 삭제 실패 (message ${message.id}):`, errorMessage(deleteError));
         return false;
       },

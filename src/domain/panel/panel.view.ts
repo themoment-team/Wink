@@ -85,11 +85,3 @@ export function buildPanelMessage(project: Project): PanelMessage {
   const state = { notion: isNotionConnected(project), repo: connectedRepo(project) };
   return { embeds: [panelEmbed(state)], components: panelComponents(state, project.id) };
 }
-
-/**
- * project 행을 만들기 전에 먼저 올리는 메시지 (메시지 ID를 얻기 위함)
- * 버튼은 customId에 project.id가 필요해서 project 생성 후 붙인다.
- */
-export function buildNewPanelMessage(): PanelMessage {
-  return { embeds: [panelEmbed({ notion: false, repo: null })], components: [] };
-}

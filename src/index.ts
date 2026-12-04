@@ -8,7 +8,7 @@ import { cleanupExpiredStates, startServer } from "./global/oauth/index.js";
 import { onGuildJoined } from "./domain/guild/index.js";
 import {
   PANEL_COMMAND_NAME,
-  cleanupDeletedPanelChannels,
+  checkPanelsOnStartup,
   ensurePanelEmojis,
   handlePanelCommand,
   onChannelDeleted,
@@ -121,7 +121,7 @@ async function main(): Promise<void> {
       // 로고 이모지를 먼저 준비해야 /패널로 올린 패널 버튼에 로고가 빠지지 않는다
       await ensurePanelEmojis(readyClient);
       await registerPanelCommand(readyClient);
-      await cleanupDeletedPanelChannels(readyClient);
+      await checkPanelsOnStartup(readyClient);
     })();
   });
 

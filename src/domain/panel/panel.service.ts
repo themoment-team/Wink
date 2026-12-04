@@ -4,6 +4,7 @@ import {
   MessageFlags,
   PermissionFlagsBits,
   RESTJSONErrorCodes,
+  SnowflakeUtil,
   type Client,
   type Guild,
   type GuildBasedChannel,
@@ -14,11 +15,15 @@ import {
 } from "discord.js";
 import type { Project } from "../../generated/prisma/client.js";
 import { prisma } from "../../global/db/index.js";
+import { parseCustomId } from "../../global/interaction/index.js";
 import { toBigIntId, toStringId } from "../../global/util/discordId.js";
 import { ensureGuild } from "../guild/index.js";
-import { buildNewPanelMessage, buildPanelMessage } from "./panel.view.js";
+import { buildPanelMessage } from "./panel.view.js";
 
 export type PanelChannel = TextChannel | NewsChannel;
+
+/** 패널 전송 전 project의 panelMessageId (디스코드 메시지 ID는 0이 될 수 없음) */
+const PENDING_MESSAGE_ID = 0n;
 
 const REQUIRED_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -34,6 +39,14 @@ function errorMessage(error: unknown): string {
 /** 채널/메시지가 실제로 삭제된 경우만 true (일시적인 오류를 삭제로 착각해 project를 지우지 않도록) */
 function isUnknown(error: unknown, code: RESTJSONErrorCodes): boolean {
   return error instanceof DiscordAPIError && error.code === code;
+}
+
+/**
+ * 디스코드가 요청을 확실히 거절했으면 true (권한 없음 등 → 메시지가 만들어지지 않음)
+ * 408(시간 초과)·429(요청 과다)·5xx는 일시적일 수 있어 실제로 처리됐는지 알 수 없으므로 제외한다.
+ */
+function isDefiniteRejection(error: unknown): boolean {
+  return error instanceof DiscordAPIError && error.status < 500 && error.status !== 408 && error.status !== 429;
 }
 
 // 서버별 직렬 실행
@@ -72,6 +85,7 @@ async function fetchPanelChannel(guild: Guild, channelId: bigint): Promise<Panel
 }
 
 async function fetchPanelMessage(channel: PanelChannel, messageId: bigint): Promise<Message | null> {
+  if (messageId === PENDING_MESSAGE_ID) return null;
   try {
     // 삭제 이벤트를 받지 않으므로(Guilds Intent만 사용) 캐시를 믿지 않고 항상 디스코드에 확인한다
     return await channel.messages.fetch({ message: toStringId(messageId), force: true });
@@ -89,41 +103,125 @@ async function safeDelete(message: Message): Promise<void> {
   }
 }
 
+async function deleteProjectQuietly(projectId: number): Promise<void> {
+  await prisma.project.delete({ where: { id: projectId } }).catch((error: unknown) => {
+    console.error(`[panel] project ${projectId} 되돌리기 실패:`, errorMessage(error));
+  });
+}
+
+function isPanelOf(message: Message, projectId: number): boolean {
+  return (
+    message.author.id === message.client.user.id &&
+    message.components.some(
+      (row) =>
+        "components" in row &&
+        row.components.some(
+          (component) =>
+            "customId" in component &&
+            typeof component.customId === "string" &&
+            parseCustomId(component.customId)?.projectId === projectId,
+        ),
+    )
+  );
+}
+
+/** 패널은 project 생성 직후 전송되므로 생성 시각 앞뒤 이 범위만 찾는다 (컴퓨터 시계 오차 포함) */
+const PANEL_SEARCH_WINDOW_MS = 60 * 1000;
+
+/**
+ * 이 project의 패널(봇이 보냈고 버튼 customId에 project.id가 든 메시지)을 찾는다.
+ * "최근 N개"가 아니라 project 생성 시각 직후 메시지를 보므로, 그 뒤에 채팅이 많이 쌓여도 놓치지 않는다.
+ */
+async function findPostedPanel(channel: PanelChannel, project: Project): Promise<Message | null> {
+  const createdAt = project.createdAt.getTime();
+  let after = SnowflakeUtil.generate({ timestamp: createdAt - PANEL_SEARCH_WINDOW_MS }).toString();
+
+  for (;;) {
+    const page = await channel.messages.fetch({ after, limit: 100, cache: false });
+    const panel = page.find((message) => isPanelOf(message, project.id));
+    if (panel) return panel;
+    if (page.size < 100) return null; // 채널 끝까지 봤음
+
+    const newest = page.reduce((a, b) => (a.createdTimestamp > b.createdTimestamp ? a : b));
+    if (newest.createdTimestamp > createdAt + PANEL_SEARCH_WINDOW_MS) return null; // 전송 시각 범위를 지남
+    after = newest.id;
+  }
+}
+
+/**
+ * 패널 전송 결과를 모른 채 남은 보류 project(메시지 ID가 임시값) 정리
+ * 채널에 이 project의 패널이 있으면 메시지 ID를 저장하고, 없으면 project를 지운다.
+ */
+async function resolvePendingProject(channel: PanelChannel, project: Project): Promise<Project | null> {
+  const posted = await findPostedPanel(channel, project);
+  if (!posted) {
+    await deleteProjectQuietly(project.id);
+    console.log(`[panel] 보류 project 정리 - 패널 없음 (channel ${channel.id}, project ${project.id})`);
+    return null;
+  }
+  const resolved = await prisma.project.update({
+    where: { id: project.id },
+    data: { panelMessageId: toBigIntId(posted.id) },
+  });
+  console.log(`[panel] 보류 project 복구 (channel ${channel.id}, project ${project.id})`);
+  return resolved;
+}
+
 /**
  * 새 project + 패널 메시지 생성
- * customId에 project.id가 필요한데 project에는 panelMessageId가 필수이므로
- * 버튼 없는 패널 전송 → project 생성 → 버튼만 edit 순서로 진행한다.
- * (보낸 직후 임베드를 edit 하면 디스코드가 반영하지 않으므로 임베드는 처음부터 최종 내용으로 보낸다)
+ * 버튼 customId에 project.id가 필요하므로 project를 먼저 만들고(메시지 ID는 임시값),
+ * 버튼까지 완성된 패널을 한 번에 보낸 뒤 메시지 ID를 저장한다.
+ * 보낸 직후 메시지를 수정하면 디스코드 화면에 반영되지 않는 경우가 있어(#9) 수정하지 않는다.
  */
 async function createProjectWithPanel(channel: PanelChannel): Promise<Message> {
-  const message = await channel.send({ ...buildNewPanelMessage(), flags: MessageFlags.SuppressNotifications });
+  const project = await prisma.project.create({
+    data: {
+      guildId: toBigIntId(channel.guildId),
+      panelChannelId: toBigIntId(channel.id),
+      panelMessageId: PENDING_MESSAGE_ID,
+    },
+  });
 
-  let project: Project;
+  let message: Message;
   try {
-    project = await prisma.project.create({
-      data: {
-        guildId: toBigIntId(channel.guildId),
-        panelChannelId: toBigIntId(channel.id),
-        panelMessageId: toBigIntId(message.id),
+    message = await channel.send({ ...buildPanelMessage(project), flags: MessageFlags.SuppressNotifications });
+  } catch (error) {
+    // 디스코드가 요청을 확실히 거절했다면 메시지는 없다.
+    // 타임아웃처럼 결과를 모르면 실제로 올라갔는지 채널에서 확인하고 정한다.
+    const posted = isDefiniteRejection(error)
+      ? null
+      : await findPostedPanel(channel, project).catch(() => undefined);
+    if (posted === undefined) {
+      console.error(`[panel] 패널 전송 결과 확인 실패 - project ${project.id} 보류 (봇 재시작 시 정리)`);
+      throw error;
+    }
+    if (posted === null) {
+      await deleteProjectQuietly(project.id);
+      throw error;
+    }
+    message = posted;
+  }
+
+  try {
+    await prisma.project.update({ where: { id: project.id }, data: { panelMessageId: toBigIntId(message.id) } });
+  } catch (error) {
+    // 패널을 지운 경우에만 project도 지운다.
+    // 패널이 남았는데 project를 지우면 버튼이 동작하지 않으므로 보류 상태로 두고 봇 재시작 시 정리한다.
+    const removed = await message.delete().then(
+      () => true,
+      (deleteError: unknown) => {
+        if (isUnknown(deleteError, RESTJSONErrorCodes.UnknownMessage)) return true; // 이미 지워짐
+        console.error(`[panel] 메시지 삭제 실패 (message ${message.id}):`, errorMessage(deleteError));
+        return false;
       },
-    });
-  } catch (error) {
-    await safeDelete(message);
+    );
+    if (removed) await deleteProjectQuietly(project.id);
+    else console.error(`[panel] 패널 삭제 실패 - project ${project.id} 보류 (봇 재시작 시 정리)`);
     throw error;
   }
 
-  try {
-    const panel = await message.edit({ components: buildPanelMessage(project).components });
-    console.log(`[panel] 패널 게시 - 새 project (guild ${channel.guildId}, channel ${channel.id}, project ${project.id})`);
-    return panel;
-  } catch (error) {
-    // 버튼 없는 패널이 남아 있으면 이후 "살아 있는 패널"로 보고 넘어가 버리므로 되돌린다
-    await safeDelete(message);
-    await prisma.project.delete({ where: { id: project.id } }).catch((deleteError: unknown) => {
-      console.error(`[panel] project ${project.id} 되돌리기 실패:`, errorMessage(deleteError));
-    });
-    throw error;
-  }
+  console.log(`[panel] 패널 게시 - 새 project (guild ${channel.guildId}, channel ${channel.id}, project ${project.id})`);
+  return message;
 }
 
 /** 같은 채널에 패널을 다시 올리고 panelMessageId 갱신 */
@@ -153,6 +251,7 @@ async function deleteProjectOfChannel(guildId: string, channelId: bigint): Promi
 /**
  * 기존 project의 패널 확인
  * - 채널이 삭제됐으면: project 정리
+ * - 보류 project면: 채널에서 패널을 찾아 복구하거나 정리
  * - 메시지가 삭제됐으면: 아무것도 안 함 (다시 쓰려면 그 채널에서 /패널)
  * - 메시지가 살아 있으면: redraw일 때만 다시 그림
  */
@@ -161,6 +260,11 @@ async function checkPanel(guild: Guild, project: Project, redraw: boolean): Prom
   if (!channel) {
     await deleteProjectOfChannel(guild.id, project.panelChannelId);
     return false;
+  }
+  if (project.panelMessageId === PENDING_MESSAGE_ID) {
+    const resolved = await resolvePendingProject(channel, project);
+    if (!resolved) return false;
+    project = resolved;
   }
   if (!redraw) return true;
 
@@ -183,7 +287,8 @@ export function postPanel(channel: PanelChannel): Promise<PostPanelResult> {
     if (!(await canPost(channel))) return { kind: "no-permission" };
     await ensureGuild(channel.guildId);
 
-    const existing = await prisma.project.findUnique({ where: { panelChannelId: toBigIntId(channel.id) } });
+    let existing = await prisma.project.findUnique({ where: { panelChannelId: toBigIntId(channel.id) } });
+    if (existing?.panelMessageId === PENDING_MESSAGE_ID) existing = await resolvePendingProject(channel, existing);
     if (existing) {
       const message = await fetchPanelMessage(channel, existing.panelMessageId);
       if (message) return { kind: "exists", url: message.url };
@@ -195,10 +300,10 @@ export function postPanel(channel: PanelChannel): Promise<PostPanelResult> {
 
 /**
  * 봇 시작 시 점검 (ClientReady에서 호출)
- * 꺼져 있는 동안 지워진 패널 채널의 project를 정리한다. 패널은 올리지 않는다.
- * 에러는 로그만 남기고 throw 하지 않는다.
+ * 꺼져 있는 동안 지워진 패널 채널의 project와, 전송 결과를 모른 채 남은 보류 project를 정리한다.
+ * 패널은 새로 올리지 않는다. 에러는 로그만 남기고 throw 하지 않는다.
  */
-export async function cleanupDeletedPanelChannels(client: Client<true>): Promise<void> {
+export async function checkPanelsOnStartup(client: Client<true>): Promise<void> {
   const projects = await prisma.project.findMany({ orderBy: { id: "asc" } }).catch((error: unknown) => {
     console.error("[panel] 시작 점검 실패:", errorMessage(error));
     return [];

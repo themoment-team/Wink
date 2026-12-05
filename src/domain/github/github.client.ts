@@ -50,7 +50,119 @@ function getApp(): App {
   return app;
 }
 
-export type InstallationOctokit = Awaited<ReturnType<App["getInstallationOctokit"]>>;
+/** GitHub 기능을 쓸 수 있는지 (.env에 GITHUB_APP_ID, GITHUB_PRIVATE_KEY_PATH가 모두 있는지) */
+export function isGithubConfigured(): boolean {
+  return config.GITHUB_APP_ID !== undefined && config.GITHUB_PRIVATE_KEY !== undefined;
+}
+
+/** 저장소 연결까지 쓸 수 있는지 (앱 설정 + 설치한 사람 확인용 Client ID/secret) */
+export function isGithubConnectConfigured(): boolean {
+  return isGithubConfigured() && config.GITHUB_CLIENT_ID !== undefined && config.GITHUB_CLIENT_SECRET !== undefined;
+}
+
+let appSlug: string | undefined;
+
+/** 앱 설치 주소에 쓰는 앱 이름(slug). 처음 한 번만 GitHub에 물어보고 기억한다 */
+export async function getAppSlug(): Promise<string> {
+  if (appSlug) return appSlug;
+  const { data } = await getApp().octokit.request("GET /app");
+  if (!data?.slug) throw new Error("GitHub App 정보에 slug가 없습니다.");
+  appSlug = data.slug;
+  return appSlug;
+}
+
+export interface InstallationInfo {
+  /** 앱을 설치한 계정 (조직 또는 사용자) 로그인 */
+  accountLogin: string;
+  /** 이 설치의 저장소 선택 설정 페이지 */
+  settingsUrl: string;
+}
+
+/**
+ * 설치 정보를 앱 권한으로 조회한다. 이 앱의 설치가 아니면 Octokit 에러(404)를 던진다.
+ */
+export async function getInstallation(installationId: bigint): Promise<InstallationInfo> {
+  const { data } = await getApp().octokit.request("GET /app/installations/{installation_id}", {
+    installation_id: toOctokitId(installationId),
+  });
+  const account = data.account;
+  // 사용자·조직 계정은 login이 있다. 없으면 링크·안내 문구가 깨지므로 진행하지 않는다
+  const login = account && "login" in account ? account.login : undefined;
+  if (!login) throw new Error(`GitHub 설치 ${installationId}의 계정 이름을 알 수 없습니다.`);
+  const isOrg = "type" in account! && account.type === "Organization";
+  const settingsUrl = isOrg
+    ? `https://github.com/organizations/${login}/settings/installations/${installationId}`
+    : `https://github.com/settings/installations/${installationId}`;
+  return { accountLogin: login, settingsUrl };
+}
+
+// ─────────────────────────────────────────────
+// 사용자 인증 (설치한 사람 확인)
+// Setup URL의 installation_id는 주소창에서 바꿀 수 있으므로, GitHub 로그인으로 받은 사용자 토큰으로
+// "이 사용자가 접근할 수 있는 설치"에 그 ID가 있는지 확인한다.
+// https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/about-the-setup-url
+// ─────────────────────────────────────────────
+
+/** GitHub 로그인(사용자 인증) 주소. 돌아오는 곳은 앱 설정의 첫 번째 Callback URL */
+export function buildUserAuthorizeUrl(state: string): string {
+  const { GITHUB_CLIENT_ID } = config;
+  if (!GITHUB_CLIENT_ID) throw new Error(".env에 GITHUB_CLIENT_ID와 GITHUB_CLIENT_SECRET을 설정해 주세요.");
+  const params = new URLSearchParams({ client_id: GITHUB_CLIENT_ID, state });
+  return `https://github.com/login/oauth/authorize?${params.toString()}`;
+}
+
+export interface GithubUser {
+  id: bigint;
+  login: string;
+}
+
+/**
+ * 콜백의 code를 사용자 토큰으로 바꾸고, 사용자 정보와 그 사용자가 접근할 수 있는 이 앱의 설치 ID 목록을 반환한다.
+ * 토큰은 확인에만 쓰고 저장하지 않는다.
+ */
+export async function verifyUserInstallations(code: string): Promise<{ user: GithubUser; installationIds: Set<bigint> }> {
+  const { GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET } = config;
+  if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
+    throw new Error(".env에 GITHUB_CLIENT_ID와 GITHUB_CLIENT_SECRET을 설정해 주세요.");
+  }
+
+  const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({ client_id: GITHUB_CLIENT_ID, client_secret: GITHUB_CLIENT_SECRET, code }),
+  });
+  const tokenBody = (await tokenResponse.json().catch(() => ({}))) as { access_token?: unknown; error?: unknown };
+  if (!tokenResponse.ok || typeof tokenBody.access_token !== "string") {
+    // 응답 본문에는 비밀값이 없지만, 원인 파악에 필요한 에러 코드만 남긴다
+    throw new Error(`GitHub 사용자 토큰 발급 실패 (status=${tokenResponse.status}, error=${String(tokenBody.error ?? "-")})`);
+  }
+
+  const token = tokenBody.access_token;
+  /** 사용자 토큰으로 GitHub REST API GET 요청 */
+  async function getAsUser<T>(path: string): Promise<T> {
+    const response = await fetch(`https://api.github.com${path}`, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+      },
+    });
+    if (!response.ok) throw new Error(`GitHub 요청 실패: GET ${path.split("?")[0]} (status=${response.status})`);
+    return (await response.json()) as T;
+  }
+
+  const me = await getAsUser<{ id: number; login: string }>("/user");
+  const installationIds = new Set<bigint>();
+  const perPage = 100;
+  for (let page = 1; ; page++) {
+    const data = await getAsUser<{ installations: { id: number }[] }>(`/user/installations?per_page=${perPage}&page=${page}`);
+    for (const installation of data.installations) installationIds.add(BigInt(installation.id));
+    if (data.installations.length < perPage) break;
+  }
+  return { user: { id: BigInt(me.id), login: me.login }, installationIds };
+}
+
+export type InstallationOctokit =Awaited<ReturnType<App["getInstallationOctokit"]>>;
 
 function splitFullName(fullName: string): { owner: string; repo: string } {
   const match = /^([\w.-]+)\/([\w.-]+)$/.exec(fullName);

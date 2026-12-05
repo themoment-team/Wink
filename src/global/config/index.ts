@@ -21,6 +21,10 @@ export interface Config {
    * 시작할 때 한 번 읽어 검증·변환한 값을 여기에 둔다. 비밀값이므로 로그에 출력하지 않는다.
    */
   GITHUB_PRIVATE_KEY: string | undefined;
+  /** GitHub App Client ID (선택: 저장소 연결 시 설치한 사람 확인용. GITHUB_CLIENT_SECRET과 같이 설정) */
+  GITHUB_CLIENT_ID: string | undefined;
+  /** GitHub App Client secret (비밀값이므로 로그에 출력하지 않는다) */
+  GITHUB_CLIENT_SECRET: string | undefined;
 }
 
 const REQUIRED_KEYS = ["DISCORD_TOKEN", "DATABASE_URL", "ENCRYPTION_KEY"] as const;
@@ -67,6 +71,12 @@ function loadConfig(): Config {
 
   const githubPrivateKey = rawKeyPath === undefined ? undefined : loadGithubPrivateKey(rawKeyPath);
 
+  const githubClientId = readEnv("GITHUB_CLIENT_ID");
+  const githubClientSecret = readEnv("GITHUB_CLIENT_SECRET");
+  if ((githubClientId === undefined) !== (githubClientSecret === undefined)) {
+    fail("GITHUB_CLIENT_ID와 GITHUB_CLIENT_SECRET은 같이 설정하거나 같이 비워 두세요.");
+  }
+
   return {
     DISCORD_TOKEN: readEnv("DISCORD_TOKEN")!,
     DATABASE_URL: readEnv("DATABASE_URL")!,
@@ -74,6 +84,8 @@ function loadConfig(): Config {
     ENCRYPTION_KEY: encryptionKey,
     GITHUB_APP_ID: githubAppId,
     GITHUB_PRIVATE_KEY: githubPrivateKey,
+    GITHUB_CLIENT_ID: githubClientId,
+    GITHUB_CLIENT_SECRET: githubClientSecret,
   };
 }
 

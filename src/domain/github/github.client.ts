@@ -50,7 +50,46 @@ function getApp(): App {
   return app;
 }
 
-export type InstallationOctokit = Awaited<ReturnType<App["getInstallationOctokit"]>>;
+/** GitHub 기능을 쓸 수 있는지 (.env에 GITHUB_APP_ID, GITHUB_PRIVATE_KEY_PATH가 모두 있는지) */
+export function isGithubConfigured(): boolean {
+  return config.GITHUB_APP_ID !== undefined && config.GITHUB_PRIVATE_KEY !== undefined;
+}
+
+let appSlug: string | undefined;
+
+/** 앱 설치 주소에 쓰는 앱 이름(slug). 처음 한 번만 GitHub에 물어보고 기억한다 */
+export async function getAppSlug(): Promise<string> {
+  if (appSlug) return appSlug;
+  const { data } = await getApp().octokit.request("GET /app");
+  if (!data?.slug) throw new Error("GitHub App 정보에 slug가 없습니다.");
+  appSlug = data.slug;
+  return appSlug;
+}
+
+export interface InstallationInfo {
+  /** 앱을 설치한 계정 (조직 또는 사용자) 로그인 */
+  accountLogin: string;
+  /** 이 설치의 저장소 선택 설정 페이지 */
+  settingsUrl: string;
+}
+
+/**
+ * 설치 정보를 앱 권한으로 조회한다. 이 앱의 설치가 아니면 Octokit 에러(404)를 던진다.
+ */
+export async function getInstallation(installationId: bigint): Promise<InstallationInfo> {
+  const { data } = await getApp().octokit.request("GET /app/installations/{installation_id}", {
+    installation_id: toOctokitId(installationId),
+  });
+  const account = data.account;
+  const login = account && "login" in account ? account.login : (account?.slug ?? "");
+  const isOrg = account !== null && "type" in account && account.type === "Organization";
+  const settingsUrl = isOrg
+    ? `https://github.com/organizations/${login}/settings/installations/${installationId}`
+    : `https://github.com/settings/installations/${installationId}`;
+  return { accountLogin: login, settingsUrl };
+}
+
+export type InstallationOctokit =Awaited<ReturnType<App["getInstallationOctokit"]>>;
 
 function splitFullName(fullName: string): { owner: string; repo: string } {
   const match = /^([\w.-]+)\/([\w.-]+)$/.exec(fullName);

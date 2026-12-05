@@ -5,6 +5,14 @@ import { config as loadDotenv } from "dotenv";
 
 loadDotenv({ quiet: true });
 
+export const notionCallbackPath = "/notion/callback";
+
+interface NotionOAuthConfig {
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+}
+
 export interface Config {
   /** 디스코드 봇 토큰 */
   DISCORD_TOKEN: string;
@@ -14,6 +22,8 @@ export interface Config {
   PORT: number;
   /** AES-256-GCM 키 (32바이트를 base64로 인코딩한 값) */
   ENCRYPTION_KEY: string;
+  /** 설정이 유효할 때만 Notion OAuth 연결을 활성화한다. */
+  NOTION_OAUTH: Readonly<NotionOAuthConfig> | undefined;
   /** GitHub App ID (선택: 없으면 GitHub 기능을 쓰는 순간 에러) */
   GITHUB_APP_ID: string | undefined;
   /**
@@ -38,6 +48,26 @@ function fail(message: string): never {
 function readEnv(key: string): string | undefined {
   const value = process.env[key]?.trim();
   return value ? value : undefined;
+}
+
+function loadNotionOAuth(): Readonly<NotionOAuthConfig> | undefined {
+  const clientId = readEnv("NOTION_CLIENT_ID");
+  const clientSecret = readEnv("NOTION_CLIENT_SECRET");
+  const redirectValue = readEnv("NOTION_REDIRECT_URI");
+  if (!clientId && !clientSecret && !redirectValue) return;
+  if (!clientId || !clientSecret || !redirectValue) {
+    console.warn("[config] NOTION_CLIENT_ID, NOTION_CLIENT_SECRET, NOTION_REDIRECT_URI를 함께 설정해 주세요.");
+    return;
+  }
+
+  const redirectUri = URL.parse(redirectValue);
+  if (redirectUri?.protocol !== "https:" || redirectUri.pathname !== notionCallbackPath ||
+      redirectUri.username || redirectUri.password || redirectValue.includes("#")) {
+    console.warn("[config] NOTION_REDIRECT_URI는 /notion/callback 경로의 HTTPS 주소여야 합니다.");
+    return;
+  }
+
+  return Object.freeze({ clientId, clientSecret, redirectUri: redirectUri.href });
 }
 
 function loadConfig(): Config {
@@ -82,6 +112,7 @@ function loadConfig(): Config {
     DATABASE_URL: readEnv("DATABASE_URL")!,
     PORT: port,
     ENCRYPTION_KEY: encryptionKey,
+    NOTION_OAUTH: loadNotionOAuth(),
     GITHUB_APP_ID: githubAppId,
     GITHUB_PRIVATE_KEY: githubPrivateKey,
     GITHUB_CLIENT_ID: githubClientId,

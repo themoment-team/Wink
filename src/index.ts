@@ -18,6 +18,8 @@ import {
 // ─────────────────────────────────────────────
 // 각 기능 등록 (registerHandler / registerRoute 호출하는 파일을 여기서 import)
 // startServer() 전에 import 되어야 registerRoute가 동작한다.
+import "./domain/notion/index.js";
+// TODO(GitHub 담당): import "./domain/github/index.js";
 // TODO(노션 담당): import "./domain/notion/index.js";
 import "./domain/github/index.js";
 // TODO(태스크 담당): import "./domain/task/index.js";

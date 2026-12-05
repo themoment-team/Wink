@@ -1,0 +1,336 @@
+import type {
+  CreateViewParameters,
+  DataSourceObjectResponse,
+  GetViewResponse,
+  ListDatabaseViewsResponse,
+  PropertyConfigurationRequest,
+} from "@notionhq/client";
+import { APIErrorCode } from "@notionhq/client";
+
+type Tokens = {
+  access_token: string;
+  workspace_id: string;
+  workspace_name?: string | null;
+};
+
+type Page = {
+  id: string;
+  parent?: { type: string; page_id?: string };
+  properties: Record<string, { type: string; title?: { plain_text: string }[] }>;
+};
+
+export class NotionApiError extends Error {
+  constructor(readonly status: number, readonly code?: APIErrorCode | "missing_version") {
+    super(`Notion API 요청 실패 (${status})`);
+  }
+}
+
+export class UnidentifiedTaskBoardError extends Error {}
+
+// SDK 기본 버전과 별개로, 보드 뷰 API가 지원되는 버전을 고정한다.
+const notionApiVersion = "2026-03-11";
+const templateTitle = "테스크";
+const decisionOptions = [
+  { name: "결정전(논의가 안됨)", color: "yellow", highlight: "yellow_background", group: "To-do" },
+  { name: "결정 완료 (아무 작업 X)", color: "red", highlight: "red_background", group: "In progress" },
+  { name: "결정 완료 (이슈화가 됐음)", color: "green", highlight: "green_background", group: "In progress" },
+  { name: "결정 완료 (진행중)", color: "blue", highlight: "blue_background", group: "In progress" },
+  { name: "거절됨", color: "brown", highlight: "brown_background", group: "Complete" },
+  { name: "완료", color: "gray", highlight: "gray_background", group: "Complete" },
+] as const;
+// Notion API에서 열 위치를 직접 지정할 수 없어 번호가 붙은 상태를 오름차순으로 정렬한다.
+const orderedStatusOptions = decisionOptions.map(({ name, color, group }, index) => ({
+  name: `${String(index + 1).padStart(2, "0")} ${name}`,
+  color,
+  group,
+}));
+const decisionProperty = {
+  status: { options: orderedStatusOptions },
+} satisfies PropertyConfigurationRequest;
+const decisionGuide = [
+  "논의가 되지 않은 테스크입니다.",
+  "확정만 되고, 아무런 작업이 진행되지 않은 테스크입니다. 빠르게 담당자 배정 및 일정을 정해주세요.",
+  "논의를 마치고 깃허브에 세부 사항을 포함하여 이슈가 만들어진 테스크입니다.",
+  "깃허브 리포지토리가 존재하지 않아(ex. DG 디자인) 이슈 없이 진행중인 테스크입니다.",
+];
+const teamOptions = [
+  { name: "디자인", color: "purple" },
+  { name: "백엔드", color: "red" },
+  { name: "프론트엔드", color: "blue" },
+];
+
+function text(content: string, annotations?: { bold?: boolean; color?: string }) {
+  return { type: "text", text: { content }, ...(annotations ? { annotations } : {}) };
+}
+
+function paragraph(...richText: ReturnType<typeof text>[]) {
+  return { type: "paragraph", paragraph: { rich_text: richText } };
+}
+
+function guideBlocks() {
+  return [
+    paragraph(text("회의하고자 하는 테스크들을 정리해놓은 문서입니다.")),
+    paragraph(
+      text("해당 문서에 테스크 기록 → 회의 → 기능 확정 / 보류 / 거절 여부 결정 → 확정 시 깃허브 이슈 생성 → 프로젝트 보드에서 일정 정하기", { bold: true }),
+      text(" 순서로 프로세스가 이루어집니다."),
+    ),
+    paragraph(),
+    paragraph(...decisionOptions.slice(0, decisionGuide.length).flatMap((option, index) => [
+      text(option.name, { color: option.highlight }),
+      text(` : ${decisionGuide[index]}${index < decisionGuide.length - 1 ? "\n" : ""}`),
+    ])),
+  ];
+}
+
+function pageTitle(page: Page) {
+  return Object.values(page.properties).find((property) => property.type === "title")
+    ?.title?.map((part) => part.plain_text).join("") || "제목 없음";
+}
+
+export class NotionClient {
+  constructor(
+    private readonly clientId: string,
+    private readonly secret: string,
+    private readonly redirectUri: URL,
+  ) {}
+
+  authorizationUrl(state: string): URL {
+    const url = new URL("https://api.notion.com/v1/oauth/authorize");
+    url.search = new URLSearchParams({
+      client_id: this.clientId,
+      response_type: "code",
+      owner: "user",
+      redirect_uri: this.redirectUri.href,
+      state,
+    }).toString();
+    return url;
+  }
+
+  exchange(code: string): Promise<Tokens> {
+    const basic = Buffer.from(`${this.clientId}:${this.secret}`).toString("base64");
+    return this.request("/oauth/token", `Basic ${basic}`, {
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: this.redirectUri.href,
+    });
+  }
+
+  async pages(token: string, cursor?: string) {
+    const result = await this.request<{ results: Page[]; next_cursor: string | null }>(
+      "/search", `Bearer ${token}`,
+      { filter: { property: "object", value: "page" }, start_cursor: cursor, page_size: 25 },
+    );
+    const titles = new Map(result.results.map((page) => [page.id, pageTitle(page)]));
+    return {
+      pages: result.results.map((page) => {
+        const title = titles.get(page.id) ?? "제목 없음";
+        const parentTitle = page.parent?.page_id ? titles.get(page.parent.page_id) : undefined;
+        return { id: page.id, title, ...(parentTitle ? { parentTitle } : {}) };
+      }),
+      cursor: result.next_cursor,
+    };
+  }
+
+  async childPages(token: string, pageId: string, cursor?: string) {
+    const query = new URLSearchParams({ page_size: "25" });
+    if (cursor) query.set("start_cursor", cursor);
+    const result = await this.request<{ results: Block[]; next_cursor: string | null }>(
+      `/blocks/${pageId}/children?${query}`, `Bearer ${token}`,
+    );
+    return {
+      pages: result.results.flatMap((block) => block.type === "child_page" && block.child_page
+        ? [{ id: block.id, title: block.child_page.title || "제목 없음", parentTitle: undefined }]
+        : []),
+      cursor: result.next_cursor,
+    };
+  }
+
+  async createTemplate(token: string, pageId: string, projectKey: string, allowNewBoard = false) {
+    const auth = `Bearer ${token}`;
+    const marker = `Wink 프로젝트 ID ${projectKey}`;
+    // 준비 중인 페이지는 제목으로, 완성된 페이지는 DB 설명에 넣은 식별자로 재사용한다.
+    const pendingTitle = `테스크 설정 중 · ${projectKey}`;
+    let templatePageId: string | undefined;
+    let database: Template | undefined;
+    let unidentifiedBoard = false;
+    let completePage = false;
+    for await (const block of this.children(auth, pageId)) {
+      if (block.type !== "child_page") continue;
+      if (block.child_page?.title === templateTitle) {
+        const candidate = await this.findTaskDatabase(auth, block.id, marker);
+        if (candidate.identified && candidate.database) {
+          templatePageId = block.id;
+          database = candidate.database;
+          completePage = true;
+          break;
+        }
+        unidentifiedBoard ||= candidate.hasDatabase;
+      }
+      if (block.child_page?.title === pendingTitle) templatePageId = block.id;
+    }
+    if (templatePageId && !completePage) {
+      database = (await this.findTaskDatabase(auth, templatePageId, marker)).database;
+    }
+    if (!templatePageId) {
+      if (unidentifiedBoard && !allowNewBoard) throw new UnidentifiedTaskBoardError();
+      const page = await this.request<{ id: string }>("/pages", auth, {
+        parent: { type: "page_id", page_id: pageId },
+        icon: { type: "emoji", emoji: "🔥" },
+        properties: { title: { type: "title", title: [text(pendingTitle)] } },
+        children: [...guideBlocks(), paragraph(text(marker))],
+      });
+      templatePageId = page.id;
+    }
+
+    const existingDatabase = database !== undefined;
+    database ??= await this.request<Template>("/databases", auth, {
+      parent: { type: "page_id", page_id: templatePageId },
+      title: [text(templateTitle)],
+      description: [text(marker)],
+      is_inline: true,
+      initial_data_source: {
+        properties: {
+          [templateTitle]: { title: {} },
+          "프론트 담당자": { people: {} },
+          "백 담당자": { people: {} },
+          "선택": decisionProperty,
+          "필요 전공": { multi_select: { options: teamOptions } },
+        },
+      },
+    });
+    const dataSourceId = database.data_sources.length === 1 ? database.data_sources[0]?.id : undefined;
+    if (!dataSourceId) throw new Error("테스크 데이터베이스의 데이터 소스를 하나로 확인할 수 없습니다.");
+    if (!existingDatabase || !(await this.hasBoard(auth, database.id, dataSourceId))) {
+      await this.createBoard(auth, database.id, dataSourceId);
+    }
+
+    if (!completePage) {
+      await this.request(`/pages/${templatePageId}`, auth, {
+        properties: { title: { type: "title", title: [text(templateTitle)] } },
+      }, "PATCH");
+    }
+    return { templatePageId, databaseId: database.id, dataSourceId };
+  }
+
+  private async findTaskDatabase(auth: string, pageId: string, marker: string) {
+    const candidates: Template[] = [];
+    let hasPageMarker = false;
+    for await (const block of this.children(auth, pageId)) {
+      if (block.type === "paragraph") {
+        hasPageMarker ||= block.paragraph?.rich_text.map(({ plain_text }) => plain_text).join("") === marker;
+      }
+      if (block.type === "child_database" && block.child_database?.title === templateTitle) {
+        candidates.push(await this.request<Template>(`/databases/${block.id}`, auth));
+      }
+    }
+    const marked = candidates.find((candidate) => candidate.description?.some(({ plain_text }) => plain_text === marker));
+    const onlyDatabase = candidates.length === 1 ? candidates[0] : undefined;
+    return {
+      database: marked ?? onlyDatabase,
+      identified: Boolean(marked || (hasPageMarker && onlyDatabase)),
+      hasDatabase: candidates.length > 0,
+    };
+  }
+
+  private async hasBoard(auth: string, databaseId: string, dataSourceId: string): Promise<boolean> {
+    let cursor: string | null = null;
+    do {
+      const query = new URLSearchParams({ database_id: databaseId });
+      if (cursor) query.set("start_cursor", cursor);
+      const page: ListDatabaseViewsResponse = await this.request(`/views?${query}`, auth);
+      for (const reference of page.results) {
+        const view = await this.request<GetViewResponse>(`/views/${reference.id}`, auth);
+        if (view.type === "board" && "data_source_id" in view && view.data_source_id === dataSourceId) return true;
+      }
+      cursor = page.next_cursor;
+    } while (cursor);
+    return false;
+  }
+
+  private async createBoard(auth: string, databaseId: string, dataSourceId: string): Promise<void> {
+    const source = await this.request<Pick<DataSourceObjectResponse, "properties">>(
+      `/data_sources/${dataSourceId}`, auth,
+    );
+    const decision = source.properties["선택"];
+    const teamId = source.properties["필요 전공"]?.id;
+    if (!decision || !teamId || (decision.type !== "status" && decision.type !== "select")) {
+      throw new Error("Notion 보드의 테스크 속성을 확인할 수 없습니다.");
+    }
+    const ordered = decision.type === "status" && orderedStatusOptions.every(({ name }) =>
+      decision.status.options.some((option) => option.name === name),
+    );
+    const grouping = {
+      property_id: decision.id,
+      sort: { type: ordered ? "ascending" : "manual" },
+      hide_empty_groups: false,
+    } as const;
+
+    const view: CreateViewParameters = {
+      database_id: databaseId,
+      data_source_id: dataSourceId,
+      name: "보드",
+      type: "board",
+      position: { type: "start" },
+      configuration: {
+        type: "board",
+        // 기존 생성 요청을 재시도할 때는 이미 저장된 선택 속성을 사용한다.
+        group_by: decision.type === "status"
+          ? { ...grouping, type: "status", group_by: "option" }
+          : { ...grouping, type: "select" },
+        properties: [
+          { property_id: "title", visible: true },
+          { property_id: teamId, visible: true },
+          { property_id: decision.id, visible: false },
+        ],
+      },
+    };
+    await this.request("/views", auth, view);
+  }
+
+  private async *children(auth: string, pageId: string) {
+    let cursor: string | null = null;
+    do {
+      const query = new URLSearchParams({ page_size: "100" });
+      if (cursor) query.set("start_cursor", cursor);
+      const blocks: { results: Block[]; next_cursor: string | null } =
+        await this.request(`/blocks/${pageId}/children?${query}`, auth);
+      yield* blocks.results;
+      cursor = blocks.next_cursor;
+    } while (cursor);
+  }
+
+  private async request<T>(path: string, authorization: string, body?: object, method = body ? "POST" : "GET"): Promise<T> {
+    const response = await fetch(`https://api.notion.com/v1${path}`, {
+      method,
+      headers: {
+        Authorization: authorization,
+        "Notion-Version": notionApiVersion,
+        "Content-Type": "application/json",
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15_000),
+      redirect: "error",
+    });
+    if (!response.ok) {
+      // 응답 메시지에는 사용자 입력이 포함될 수 있어 공식 오류 코드만 전달한다.
+      const error = await response.json().catch(() => undefined) as { code?: unknown } | undefined;
+      const code = error?.code === "missing_version" ? error.code : Object.values(APIErrorCode).find((value) => value === error?.code);
+      throw new NotionApiError(response.status, code);
+    }
+    return await response.json() as T;
+  }
+}
+
+type Template = {
+  id: string;
+  data_sources: { id: string }[];
+  description?: { plain_text: string }[];
+};
+
+type Block = {
+  id: string;
+  type: string;
+  child_page?: { title: string };
+  child_database?: { title: string };
+  paragraph?: { rich_text: { plain_text: string }[] };
+};

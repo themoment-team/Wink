@@ -12,7 +12,7 @@ import type { Project } from "../../generated/prisma/client.js";
 import { prisma } from "../../global/db/index.js";
 import { buildCustomId, type RoutableInteraction } from "../../global/interaction/index.js";
 import { consumeState, createState, sendResultPage } from "../../global/oauth/index.js";
-import { toBigIntId } from "../../global/util/discordId.js";
+import { toBigIntId, toStringId } from "../../global/util/discordId.js";
 import { ensureGuild } from "../guild/index.js";
 import { isGithubConnected, refreshPanel } from "../panel/index.js";
 import {
@@ -37,6 +37,13 @@ import {
  *    → 1)의 안내 메시지를 저장소 선택 메뉴로 바꿈 (저장소가 1개면 선택 없이 바로 연결)
  * 4) 저장소 선택 (github:repo:<projectId>) → installationId·githubRepo를 함께 저장, 패널 다시 그리기
  *
+ * 저장소 변경 (이미 연결된 패널)
+ * 5) [GitHub 레포 변경] (github:change:<projectId>, 서버 관리 권한 필요)
+ *    → 지금 연결된 설치(installation)의 다른 저장소를 선택 메뉴로 보여준다 → 고르면 4)와 같다
+ *      (설치는 연결할 때 이미 확인했으므로 GitHub 로그인을 다시 하지 않는다)
+ * 6) [다른 계정의 저장소로 변경] (github:reinstall:<projectId>)
+ *    → 다른 계정·조직의 저장소로 옮길 때. 1)~4)를 그대로 다시 진행한다
+ *
  * 2)~4)에서 1)의 안내 메시지를 고치려면 버튼 interaction이 필요해서 메모리에 들고 있는다.
  * 디스코드 interaction 토큰은 15분, state는 10분 유효하므로 흐름이 살아 있는 동안은 항상 고칠 수 있다.
  * 봇이 재시작되면 메모리가 비므로 브라우저 페이지에서 "다시 눌러 달라"고 안내한다.
@@ -51,7 +58,7 @@ const SWEEP_INTERVAL_MS = 60 * 1000;
 const SELECT_MAX_OPTIONS = 25;
 /** 디스코드 선택 메뉴 옵션 value 최대 길이 */
 const SELECT_VALUE_MAX = 100;
-const EXPIRED_MESSAGE = "이 연결 요청은 만료됐어요. 패널에서 [GitHub 연결]을 다시 눌러 주세요.";
+const EXPIRED_MESSAGE = "이 연결 요청은 만료됐어요. 패널에서 다시 시작해 주세요.";
 
 interface Flow {
   projectId: number;
@@ -152,10 +159,19 @@ async function handleConnect(interaction: RoutableInteraction, project: Project)
 
   // 시간이 걸릴 수 있는 GitHub 요청 전에 먼저 응답을 예약한다 (3초 제한)
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  await startInstallFlow(interaction, project);
+}
 
+/**
+ * 앱 설치 링크를 안내하고 1)~4) 흐름을 시작한다. interaction은 이미 응답을 예약(defer)한 상태여야 한다.
+ * 이후 단계는 이 interaction의 응답 메시지를 고쳐 가며 진행한다.
+ */
+async function startInstallFlow(interaction: MessageComponentInteraction, project: Project): Promise<void> {
+  // 라우터가 project가 지금 서버의 것인지 확인했으므로 interaction.guildId와 같다
+  const guildId = toStringId(project.guildId);
   const slug = await getAppSlug();
-  await ensureGuild(interaction.guildId); // oauth_state의 FK
-  const state = await createState("github_install", interaction.guildId, interaction.user.id);
+  await ensureGuild(guildId); // oauth_state의 FK
+  const state = await createState("github_install", guildId, interaction.user.id);
   cancelFlowsOf(project.id);
   flows.set(state, { projectId: project.id, interaction, expiresAt: Date.now() + STATE_TTL_MS });
 
@@ -210,10 +226,14 @@ export const handleSetup: RequestHandler = async (req, res) => {
 // ─────────────────────────────────────────────
 // 3) GitHub Callback URL: 설치한 사람 확인 → 저장소 선택
 // ─────────────────────────────────────────────
-function repoSelectRow(projectId: number, repos: string[]): ActionRowBuilder<StringSelectMenuBuilder> {
+function repoSelectRow(
+  projectId: number,
+  repos: string[],
+  placeholder = "이슈를 만들 저장소를 골라 주세요",
+): ActionRowBuilder<StringSelectMenuBuilder> {
   const menu = new StringSelectMenuBuilder()
     .setCustomId(buildCustomId(GITHUB_FEATURE, "repo", projectId))
-    .setPlaceholder("이슈를 만들 저장소를 골라 주세요")
+    .setPlaceholder(placeholder)
     .addOptions(
       repos.map((fullName) => ({
         label: repoName(fullName).slice(0, 100),
@@ -341,18 +361,127 @@ async function handleRepoSelect(interaction: RoutableInteraction, project: Proje
   const repos = await listRepos(selection.installationId);
   if (!repos.includes(chosen)) {
     await interaction.editReply({
-      content: `\`${chosen}\` 저장소에 앱 권한이 없어요. [GitHub 연결]을 다시 눌러 주세요.`,
+      content: `\`${chosen}\` 저장소에 앱 권한이 없어요. 패널에서 다시 시작해 주세요.`,
       components: [],
     });
     return;
   }
 
   selections.delete(key);
+  // project는 라우터가 이 선택 직전에 읽은 값이라, 연결돼 있었으면 바꾸기 전 저장소다
+  const previous = isGithubConnected(project) ? project.githubRepo : null;
   await connectRepo(interaction, project.id, selection.installationId, chosen);
   await interaction.editReply({
-    content: `✅ **${chosen}** 저장소를 연결했어요. 이제 패널에서 이슈를 만들 수 있어요.`,
+    content:
+      previous !== null && previous !== chosen
+        ? `✅ 이슈를 만들 저장소를 **${chosen}**(으)로 바꿨어요.\n-# 이전 저장소: ${previous}`
+        : `✅ **${chosen}** 저장소를 연결했어요. 이제 패널에서 이슈를 만들 수 있어요.`,
     components: [],
   });
+}
+
+// ─────────────────────────────────────────────
+// 5) [GitHub 레포 변경] 버튼: 같은 설치의 다른 저장소로 바꾸기
+// ─────────────────────────────────────────────
+
+/** 설치가 지워졌거나(404) 정지된(403) 경우. 이 설치로는 더 이상 저장소를 볼 수 없다 */
+function isInstallationGone(error: unknown): boolean {
+  const status = (error as { status?: unknown }).status;
+  return status === 404 || status === 403;
+}
+
+function reinstallRow(projectId: number): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(buildCustomId(GITHUB_FEATURE, "reinstall", projectId))
+      .setLabel("다른 계정의 저장소로 변경")
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+async function handleChange(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isButton()) return;
+
+  if (!canManage(interaction)) {
+    await interaction.reply({ content: NO_PERMISSION_MESSAGE, flags: MessageFlags.Ephemeral });
+    return;
+  }
+  if (!isGithubConnectConfigured()) {
+    await interaction.reply({
+      content: "이 봇에는 GitHub App 설정이 없어요. 관리자에게 알려 주세요.",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+  const { githubInstallationId: installationId, githubRepo: current } = project;
+  if (installationId === null || current === null) {
+    await interaction.reply({
+      content: "아직 연결된 저장소가 없어요. 패널에서 [GitHub 연결]을 먼저 눌러 주세요.",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  let installation;
+  let repos;
+  try {
+    installation = await getInstallation(installationId);
+    repos = await listRepos(installationId);
+  } catch (error) {
+    if (!isInstallationGone(error)) throw error;
+    console.warn(`[github] 저장소 변경: 설치를 찾을 수 없음 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
+    await interaction.editReply({
+      content: `연결된 GitHub 앱 설치가 삭제됐거나 정지돼서 저장소를 불러올 수 없어요.\n아래 버튼을 눌러 다시 연결해 주세요.`,
+      components: [reinstallRow(project.id)],
+    });
+    return;
+  }
+
+  // 선택 메뉴 value는 100자까지라 넘는 저장소는 뺀다 (3)과 같음). 지금 저장소는 고를 필요가 없으므로 뺀다
+  const choices = repos.filter((fullName) => fullName.length <= SELECT_VALUE_MAX && fullName !== current);
+  const head = `지금은 **${current}** 저장소에 이슈를 만들고 있어요.`;
+  const addRepoLink = `찾는 저장소가 없나요? [GitHub 앱 설정에서 저장소 추가](<${installation.settingsUrl}>)`;
+
+  if (choices.length === 0) {
+    await interaction.editReply({
+      content: `${head}\n**${installation.accountLogin}**에서 바꿀 수 있는 다른 저장소가 없어요. ${addRepoLink} 후 다시 눌러 주세요.`,
+      components: [reinstallRow(project.id)],
+    });
+    return;
+  }
+
+  // 고르면 4) handleRepoSelect가 처리한다
+  selections.set(selectionKey(project.id, interaction.user.id), {
+    installationId,
+    expiresAt: Date.now() + SELECTION_TTL_MS,
+  });
+  const overflow = choices.length > SELECT_MAX_OPTIONS ? `\n-# 저장소가 많아 앞의 ${SELECT_MAX_OPTIONS}개만 보여요.` : "";
+  await interaction.editReply({
+    content: `${head} 바꿀 저장소를 골라 주세요.\n-# ${addRepoLink}${overflow}`,
+    components: [
+      repoSelectRow(project.id, choices.slice(0, SELECT_MAX_OPTIONS), "바꿀 저장소를 골라 주세요"),
+      reinstallRow(project.id),
+    ],
+  });
+}
+
+// ─────────────────────────────────────────────
+// 6) [다른 계정의 저장소로 변경] 버튼: 1)~4)를 다시 진행
+// ─────────────────────────────────────────────
+async function handleReinstall(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isButton()) return;
+
+  if (!canManage(interaction)) {
+    await interaction.update({ content: NO_PERMISSION_MESSAGE, components: [] });
+    return;
+  }
+
+  // 5)의 안내 메시지를 설치 링크 안내로 바꾸고, 이후 단계도 이 메시지를 고쳐 가며 진행한다
+  await interaction.deferUpdate();
+  selections.delete(selectionKey(project.id, interaction.user.id));
+  await startInstallFlow(interaction, project);
 }
 
 export async function handleGithubInteraction(
@@ -363,4 +492,6 @@ export async function handleGithubInteraction(
   if (!project) return;
   if (action === "connect") await handleConnect(interaction, project);
   else if (action === "repo") await handleRepoSelect(interaction, project);
+  else if (action === "change") await handleChange(interaction, project);
+  else if (action === "reinstall") await handleReinstall(interaction, project);
 }

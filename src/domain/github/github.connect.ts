@@ -40,7 +40,9 @@ import {
  * 저장소 변경 (이미 연결된 패널)
  * 5) [GitHub 레포 변경] (github:change:<projectId>, 서버 관리 권한 필요)
  *    → 지금 연결된 설치(installation)의 다른 저장소를 선택 메뉴로 보여준다 → 고르면 4)와 같다
- *      (설치는 연결할 때 이미 확인했으므로 GitHub 로그인을 다시 하지 않는다)
+ *      (설치는 연결할 때 이미 확인했으므로 GitHub 로그인을 다시 하지 않는다.
+ *       즉 서버 관리 권한이 있는 사람은 그 설치에 허용된 모든 저장소로 바꿀 수 있다고 본다.
+ *       허용 범위는 앱을 설치한 GitHub 계정이 설치할 때 정한 것이다)
  * 6) [다른 계정의 저장소로 변경] (github:reinstall:<projectId>)
  *    → 다른 계정·조직의 저장소로 옮길 때. 1)~4)를 그대로 다시 진행한다
  *
@@ -384,10 +386,17 @@ async function handleRepoSelect(interaction: RoutableInteraction, project: Proje
 // 5) [GitHub 레포 변경] 버튼: 같은 설치의 다른 저장소로 바꾸기
 // ─────────────────────────────────────────────
 
-/** 설치가 지워졌거나(404) 정지된(403) 경우. 이 설치로는 더 이상 저장소를 볼 수 없다 */
+/**
+ * 설치가 지워졌거나(404) 정지된(403) 경우. 이 설치로는 더 이상 저장소를 볼 수 없다.
+ * 403은 속도 제한에도 오므로, 속도 제한 헤더가 있으면 설치 문제로 보지 않는다.
+ */
 function isInstallationGone(error: unknown): boolean {
-  const status = (error as { status?: unknown }).status;
-  return status === 404 || status === 403;
+  const { status, response } = error as { status?: unknown; response?: { headers?: Record<string, unknown> } };
+  if (status === 404) return true;
+  if (status !== 403) return false;
+  const headers = response?.headers ?? {};
+  const remaining = headers["x-ratelimit-remaining"];
+  return remaining !== 0 && remaining !== "0" && headers["retry-after"] === undefined;
 }
 
 function reinstallRow(projectId: number): ActionRowBuilder<ButtonBuilder> {
@@ -427,10 +436,19 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
   let installation;
   let repos;
   try {
-    installation = await getInstallation(installationId);
-    repos = await listRepos(installationId);
+    // 메뉴에는 SELECT_MAX_OPTIONS개만 보이므로 저장소는 첫 페이지만 받는다 (선택 후 4)에서 전체로 다시 확인한다)
+    [installation, repos] = await Promise.all([
+      getInstallation(installationId),
+      listRepos(installationId, { maxPages: 1 }),
+    ]);
   } catch (error) {
-    if (!isInstallationGone(error)) throw error;
+    if (!isInstallationGone(error)) {
+      console.error(`[github] 저장소 변경: GitHub 조회 실패 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
+      await interaction
+        .editReply({ content: "GitHub에서 저장소 목록을 불러오지 못했어요. 잠시 후 다시 눌러 주세요.", components: [] })
+        .catch(() => undefined);
+      return;
+    }
     console.warn(`[github] 저장소 변경: 설치를 찾을 수 없음 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
     await interaction.editReply({
       content: `연결된 GitHub 앱 설치가 삭제됐거나 정지돼서 저장소를 불러올 수 없어요.\n아래 버튼을 눌러 다시 연결해 주세요.`,
@@ -477,11 +495,23 @@ async function handleReinstall(interaction: RoutableInteraction, project: Projec
     await interaction.update({ content: NO_PERMISSION_MESSAGE, components: [] });
     return;
   }
+  if (!isGithubConnectConfigured()) {
+    await interaction.update({ content: "이 봇에는 GitHub App 설정이 없어요. 관리자에게 알려 주세요.", components: [] });
+    return;
+  }
 
   // 5)의 안내 메시지를 설치 링크 안내로 바꾸고, 이후 단계도 이 메시지를 고쳐 가며 진행한다
   await interaction.deferUpdate();
   selections.delete(selectionKey(project.id, interaction.user.id));
-  await startInstallFlow(interaction, project);
+  try {
+    await startInstallFlow(interaction, project);
+  } catch (error) {
+    // 이미 deferUpdate 했으므로 라우터의 followUp만으로는 이 메시지가 정리되지 않는다
+    console.error(`[github] 재설치 안내 실패 (project ${project.id}, ${errorMessage(error)})`);
+    await interaction
+      .editReply({ content: "GitHub 연결을 시작하지 못했어요. 잠시 후 패널에서 다시 시작해 주세요.", components: [] })
+      .catch(() => undefined);
+  }
 }
 
 export async function handleGithubInteraction(

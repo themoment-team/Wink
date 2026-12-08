@@ -75,7 +75,7 @@ function panelComponents({ notion, repo }: PanelState, projectId: number): Actio
   if (notion && repo !== null) {
     return [
       buttonRow(["taskCreate", "taskEdit", "taskDelete", "alertSubscribe"], projectId),
-      buttonRow(["issueCreate"], projectId),
+      buttonRow(["issueCreate", "issueList"], projectId),
       buttonRow(["notionSettings", "githubChange"], projectId),
     ];
   }

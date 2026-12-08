@@ -25,6 +25,7 @@ export const PANEL_BUTTONS = {
   taskEdit: { feature: "task", action: "edit", label: "태스크 수정", style: ButtonStyle.Secondary },
   taskDelete: { feature: "task", action: "delete", label: "태스크 삭제", style: ButtonStyle.Danger },
   issueCreate: { feature: "issue", action: "create", label: "이슈 생성", style: ButtonStyle.Success },
+  issueList: { feature: "issue", action: "list", label: "이슈 조회", style: ButtonStyle.Secondary },
   alertSubscribe: { feature: "alert", action: "subscribe", label: "알림 등록", style: ButtonStyle.Secondary },
 } as const satisfies Record<string, PanelButtonDef>;
 

@@ -181,13 +181,16 @@ export async function getInstallationOctokit(installationId: bigint): Promise<In
   return octokit;
 }
 
-/** 앱이 설치된 저장소의 full_name 목록("owner/repo")을 반환한다. */
-export async function listRepos(installationId: bigint): Promise<string[]> {
+/**
+ * 앱이 설치된 저장소의 full_name 목록("owner/repo")을 반환한다.
+ * maxPages를 주면 그 페이지(100개씩)까지만 받는다. 저장소가 있는지 확인할 때는 주지 않는다.
+ */
+export async function listRepos(installationId: bigint, { maxPages = Infinity }: { maxPages?: number } = {}): Promise<string[]> {
   const octokit = await getInstallationOctokit(installationId);
   const perPage = 100;
   // 페이지를 넘기는 중에 저장소가 바뀌면 같은 저장소가 두 번 올 수 있어 Set으로 모은다
   const repos = new Set<string>();
-  for (let page = 1; ; page++) {
+  for (let page = 1; page <= maxPages; page++) {
     const { data } = await octokit.request("GET /installation/repositories", { per_page: perPage, page });
     for (const repo of data.repositories) repos.add(repo.full_name);
     // total_count는 페이지를 넘기는 중에 바뀔 수 있으므로 마지막 페이지(100개 미만)로만 끝을 판단한다

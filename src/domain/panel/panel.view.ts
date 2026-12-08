@@ -74,9 +74,9 @@ function panelEmbed({ notion, repo }: PanelState): EmbedBuilder {
 function panelComponents({ notion, repo }: PanelState, projectId: number): ActionRowBuilder<ButtonBuilder>[] {
   if (notion && repo !== null) {
     return [
-      buttonRow(["taskCreate", "taskEdit", "taskDelete", "alertSubscribe"], projectId),
+      buttonRow(["taskCreate", "taskEdit", "taskDelete"], projectId),
       buttonRow(["issueCreate", "issueList"], projectId),
-      buttonRow(["notionSettings", "githubChange"], projectId),
+      buttonRow(["notionSettings", "githubChange", "alertSubscribe"], projectId),
     ];
   }
   const keys: PanelButtonKey[] = [notion ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];

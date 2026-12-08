@@ -22,6 +22,7 @@ import {
   isGithubConnectConfigured,
   listRepos,
   verifyUserInstallations,
+  type GithubUser,
 } from "./github.client.js";
 
 /**
@@ -46,6 +47,9 @@ import {
  * 6) [다른 계정의 저장소로 변경] (github:reinstall:<projectId>)
  *    → 다른 계정·조직의 저장소로 옮길 때. 1)~4)를 그대로 다시 진행한다
  *
+ * 내 GitHub 계정 연결 (이슈 담당자 지정용)
+ * 7) [GitHub 계정 연결] (github:account:<projectId>) → GitHub 로그인 → 3)과 같은 Callback URL → github_user_link 저장
+ *
  * 2)~4)에서 1)의 안내 메시지를 고치려면 버튼 interaction이 필요해서 메모리에 들고 있는다.
  * 디스코드 interaction 토큰은 15분, state는 10분 유효하므로 흐름이 살아 있는 동안은 항상 고칠 수 있다.
  * 봇이 재시작되면 메모리가 비므로 브라우저 페이지에서 "다시 눌러 달라"고 안내한다.
@@ -63,6 +67,8 @@ const SELECT_VALUE_MAX = 100;
 const EXPIRED_MESSAGE = "이 연결 요청은 만료됐어요. 패널에서 다시 시작해 주세요.";
 
 interface Flow {
+  /** install: 1)~4) 저장소 연결, account: 7) 내 GitHub 계정 연결 */
+  kind: "install" | "account";
   projectId: number;
   /** 1)의 버튼 interaction (안내 메시지를 고치는 데 쓴다) */
   interaction: MessageComponentInteraction;
@@ -106,7 +112,8 @@ function takeFlow(state: unknown): Flow | null {
 /** 같은 패널에서 먼저 시작한 연결 흐름을 끝내고 그 안내 메시지를 만료로 바꾼다 */
 function cancelFlowsOf(projectId: number): void {
   for (const [state, flow] of flows) {
-    if (flow.projectId !== projectId) continue;
+    // 계정 연결은 사람마다 따로 진행하므로 저장소 연결을 다시 시작해도 끊지 않는다
+    if (flow.projectId !== projectId || flow.kind !== "install") continue;
     flows.delete(state);
     void flow.interaction.editReply({ content: EXPIRED_MESSAGE, components: [] }).catch(() => undefined);
   }
@@ -175,7 +182,7 @@ async function startInstallFlow(interaction: MessageComponentInteraction, projec
   await ensureGuild(guildId); // oauth_state의 FK
   const state = await createState("github_install", guildId, interaction.user.id);
   cancelFlowsOf(project.id);
-  flows.set(state, { projectId: project.id, interaction, expiresAt: Date.now() + STATE_TTL_MS });
+  flows.set(state, { kind: "install", projectId: project.id, interaction, expiresAt: Date.now() + STATE_TTL_MS });
 
   const url = `https://github.com/apps/${encodeURIComponent(slug)}/installations/new?state=${state}`;
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -272,6 +279,9 @@ export const handleCallback: RequestHandler = async (req, res) => {
     return sendFail(res, "GitHub 로그인을 취소했어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
   }
   if (!consumed) return sendFail(res, "링크가 만료됐어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
+  if (typeof code === "string" && code.length > 0 && flow?.kind === "account") {
+    return finishAccountLink(res, code, consumed.discordUserId, flow);
+  }
   if (!flow || flow.installationId === undefined) {
     return sendFail(res, "디스코드에서 [GitHub 연결]을 한 번 더 눌러 주세요.", "다시 시도해 주세요");
   }
@@ -292,13 +302,8 @@ export const handleCallback: RequestHandler = async (req, res) => {
     return sendFail(res, "패널을 찾을 수 없어요. 패널을 다시 올려 주세요.");
   }
 
-  // 확인된 GitHub 계정을 디스코드 사용자와 연결해 둔다 (이슈 담당자 지정에 쓸 수 있다)
-  const discordUserId = toBigIntId(consumed.discordUserId);
-  await prisma.githubUserLink.upsert({
-    where: { discordUserId },
-    create: { discordUserId, githubUserId: user.id, githubLogin: user.login },
-    update: { githubUserId: user.id, githubLogin: user.login, linkedAt: new Date() },
-  });
+  // 확인된 GitHub 계정을 디스코드 사용자와 연결해 둔다 (이슈 담당자 지정에 쓴다)
+  await saveUserLink(consumed.discordUserId, user);
 
   const installation = await getInstallation(installationId);
   // 디스코드 선택 메뉴 value는 100자까지라, 넘는 저장소는 고를 수 없게 뺀다 (자르면 검증이 깨진다)
@@ -514,6 +519,61 @@ async function handleReinstall(interaction: RoutableInteraction, project: Projec
   }
 }
 
+// ─────────────────────────────────────────────
+// 7) [GitHub 계정 연결] (github:account:<projectId>, 권한 필요 없음)
+//    → GitHub 로그인만 해서 디스코드 사용자와 GitHub 계정을 잇는다 (이슈 담당자 지정용)
+//    앱의 Callback URL은 하나라 3)과 같은 /github/callback으로 돌아오고, flow.kind로 구분한다
+// ─────────────────────────────────────────────
+async function saveUserLink(discordUserId: string, user: GithubUser): Promise<void> {
+  const id = toBigIntId(discordUserId);
+  await prisma.githubUserLink.upsert({
+    where: { discordUserId: id },
+    create: { discordUserId: id, githubUserId: user.id, githubLogin: user.login },
+    update: { githubUserId: user.id, githubLogin: user.login, linkedAt: new Date() },
+  });
+}
+
+/** 다른 도메인(이슈 등)의 안내 메시지에 붙이는 [GitHub 계정 연결] 버튼 */
+export function githubAccountButton(projectId: number): ButtonBuilder {
+  return new ButtonBuilder()
+    .setCustomId(buildCustomId(GITHUB_FEATURE, "account", projectId))
+    .setLabel("GitHub 계정 연결")
+    .setStyle(ButtonStyle.Secondary);
+}
+
+async function handleAccountLink(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isButton()) return;
+  if (!isGithubConnectConfigured()) {
+    await interaction.reply({ content: "이 봇에는 GitHub App 설정이 없어요. 관리자에게 알려 주세요.", flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  // 버튼이 붙은 안내 메시지를 로그인 링크로 바꾸고, 로그인이 끝나면 이 메시지를 결과로 고친다
+  await interaction.deferUpdate();
+  const guildId = toStringId(project.guildId);
+  await ensureGuild(guildId); // oauth_state의 FK
+  const state = await createState("github_user", guildId, interaction.user.id);
+  flows.set(state, { kind: "account", projectId: project.id, interaction, expiresAt: Date.now() + STATE_TTL_MS });
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setLabel("GitHub 로그인").setStyle(ButtonStyle.Link).setURL(buildUserAuthorizeUrl(state)),
+  );
+  await interaction.editReply({
+    content: "아래 버튼으로 GitHub에 로그인하면 계정이 연결돼요. 이후 만드는 이슈의 담당자로 지정돼요.\n-# 링크는 10분 동안 쓸 수 있어요.",
+    components: [row],
+  });
+}
+
+async function finishAccountLink(res: Response, code: string, discordUserId: string, flow: Flow): Promise<void> {
+  const { user } = await verifyUserInstallations(code);
+  await saveUserLink(discordUserId, user);
+  console.log(`[github] 계정 연결 (discord ${discordUserId}, github ${user.login})`);
+  await flow.interaction
+    .editReply({ content: `✅ GitHub 계정 **${user.login}**을 연결했어요. 이제 [이슈 생성]을 누르면 담당자로 지정돼요.`, components: [] })
+    .catch(() => undefined);
+  sendResultPage(res, { success: true, title: "GitHub 계정 연결 완료", message: "디스코드로 돌아가세요." });
+}
+
 export async function handleGithubInteraction(
   interaction: RoutableInteraction,
   action: string,
@@ -524,4 +584,5 @@ export async function handleGithubInteraction(
   else if (action === "repo") await handleRepoSelect(interaction, project);
   else if (action === "change") await handleChange(interaction, project);
   else if (action === "reinstall") await handleReinstall(interaction, project);
+  else if (action === "account") await handleAccountLink(interaction, project);
 }

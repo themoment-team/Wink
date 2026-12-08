@@ -58,6 +58,8 @@ function panelEmbed({ notion, repo }: PanelState): EmbedBuilder {
       .setTitle(repoName(repo))
       .setDescription(
         [
+          "-# 오늘은 어떤 계획을 세워 볼까요?",
+          "",
           `🔹 Notion: 연결됨 · [노션에서 열기](<${notionUrl(notion)}>)`,
           `🔹 GitHub: [${escapeMarkdown(repo)}](<https://github.com/${repo}>)`,
         ].join("\n"),

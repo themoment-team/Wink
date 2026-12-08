@@ -19,6 +19,34 @@ import { config } from "../../global/config/index.js";
  */
 export const GITHUB_API_VERSION = "2026-03-10";
 
+interface GithubErrorShape {
+  status?: unknown;
+  response?: { headers?: Record<string, unknown>; data?: unknown };
+}
+
+/** Octokit 에러 응답 본문의 message (없으면 빈 문자열). 로그에는 남기지 않는다 */
+export function githubErrorMessage(error: unknown): string {
+  const data = (error as GithubErrorShape).response?.data;
+  const message = typeof data === "object" && data !== null ? (data as { message?: unknown }).message : undefined;
+  return typeof message === "string" ? message : "";
+}
+
+/**
+ * GitHub 요청 한도에 걸린 에러인지.
+ * 보조 요청 한도(secondary rate limit)는 retry-after 없이, 남은 요청 수가 0보다 커도 403으로 올 수 있어
+ * 헤더와 함께 응답 메시지도 본다.
+ * https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit
+ */
+export function isRateLimited(error: unknown): boolean {
+  const { status, response } = error as GithubErrorShape;
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const headers = response?.headers ?? {};
+  const remaining = headers["x-ratelimit-remaining"];
+  if (headers["retry-after"] !== undefined || remaining === 0 || remaining === "0") return true;
+  return /rate limit/i.test(githubErrorMessage(error));
+}
+
 let app: App | undefined;
 
 type Hookable = Pick<App["octokit"], "hook">;

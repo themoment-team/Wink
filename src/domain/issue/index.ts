@@ -18,6 +18,7 @@ import {
   createIssue,
   isGithubConfigured,
   isGithubConnectConfigured,
+  isRateLimited,
   listIssues,
 } from "../github/github.client.js";
 import { githubAccountButton } from "../github/github.connect.js";
@@ -68,14 +69,11 @@ function shortTitle(title: string): string {
 
 /** GitHub 실패를 사용자 안내 문구로 바꾸고 로그를 남긴다 (응답 본문은 로그에 넣지 않는다) */
 function githubFailure(error: unknown, stage: string, projectId: number): string {
-  const { status, response } = error as { status?: unknown; response?: { headers?: Record<string, unknown> } };
+  const { status } = error as { status?: unknown };
   console.error(`[issue] ${stage} 실패 (project ${projectId}, ${typeof status === "number" ? `status=${status}` : error instanceof Error ? error.message : String(error)})`);
 
-  // 요청 한도 초과도 403으로 오므로 권한 문제보다 먼저 구분한다 (github.connect.ts의 isInstallationGone과 같은 기준)
-  const headers = response?.headers ?? {};
-  const remaining = headers["x-ratelimit-remaining"];
-  const rateLimited = status === 429 || headers["retry-after"] !== undefined || (status === 403 && (remaining === 0 || remaining === "0"));
-  if (rateLimited) return "GitHub 요청이 많아요. 잠시 후 다시 시도해 주세요.";
+  // 요청 한도 초과도 403으로 오므로 권한 문제보다 먼저 구분한다
+  if (isRateLimited(error)) return "GitHub 요청이 많아요. 잠시 후 다시 시도해 주세요.";
   if (status === 401 || status === 403 || status === 404 || status === 410) {
     return "GitHub 저장소에 접근할 수 없어요. 패널의 [GitHub 설정]에서 연결을 확인해 주세요.";
   }

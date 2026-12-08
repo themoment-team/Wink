@@ -19,7 +19,9 @@ import {
   buildUserAuthorizeUrl,
   getAppSlug,
   getInstallation,
+  githubErrorMessage,
   isGithubConnectConfigured,
+  isRateLimited,
   listRepos,
   verifyUserInstallations,
   type GithubUser,
@@ -397,16 +399,14 @@ async function handleRepoSelect(interaction: RoutableInteraction, project: Proje
 // ─────────────────────────────────────────────
 
 /**
- * 설치가 지워졌거나(404) 정지된(403) 경우. 이 설치로는 더 이상 저장소를 볼 수 없다.
- * 403은 속도 제한에도 오므로, 속도 제한 헤더가 있으면 설치 문제로 보지 않는다.
+ * 설치가 지워졌거나(404) 정지된(403 + "suspended") 경우. 이 설치로는 더 이상 저장소를 볼 수 없다.
+ * 403은 요청 한도에도 오므로, 원인이 분명하지 않은 403은 설치 문제로 보지 않고 일반 조회 실패로 안내한다.
  */
 function isInstallationGone(error: unknown): boolean {
-  const { status, response } = error as { status?: unknown; response?: { headers?: Record<string, unknown> } };
+  if (isRateLimited(error)) return false;
+  const { status } = error as { status?: unknown };
   if (status === 404) return true;
-  if (status !== 403) return false;
-  const headers = response?.headers ?? {};
-  const remaining = headers["x-ratelimit-remaining"];
-  return remaining !== 0 && remaining !== "0" && headers["retry-after"] === undefined;
+  return status === 403 && /suspended/i.test(githubErrorMessage(error));
 }
 
 function reinstallRow(projectId: number): ActionRowBuilder<ButtonBuilder> {

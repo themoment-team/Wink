@@ -47,11 +47,23 @@ function connectedRepo(project: Project): { installationId: bigint; repo: string
   return { installationId: project.githubInstallationId, repo: project.githubRepo };
 }
 
+/**
+ * 메시지에 넣을 이슈 제목 처리. 제목은 외부인도 쓸 수 있으므로 링크를 만들 수 없게 한다.
+ * - 제목은 링크 글자 밖에 둔다: 링크 글자에 주소가 섞이면 디스코드가 진짜 이슈 링크까지 무시한다
+ * - escapeMarkdown은 대괄호를 건드리지 않고, 디스코드는 "\]"도 인정하지 않아
+ *   "a](<https://evil.example>) [b" 같은 제목이 가짜 링크가 되므로 대괄호를 전각 문자로 바꾼다
+ * - 제목 속 주소도 디스코드가 자동으로 링크로 만들므로 "://" 사이에 보이지 않는 문자(ZWSP)를 넣어 막는다
+ */
+function safeTitle(text: string): string {
+  const noLinks = text.replaceAll("[", "［").replaceAll("]", "］").replaceAll("://", ":\u200b//");
+  return escapeMarkdown(noLinks);
+}
+
 /** 여러 줄·긴 제목을 목록 한 줄에 맞게 줄인다 */
 function shortTitle(title: string): string {
   const oneLine = title.replace(/\s+/g, " ").trim();
   const cut = oneLine.length > LIST_TITLE_MAX_LENGTH ? `${oneLine.slice(0, LIST_TITLE_MAX_LENGTH)}…` : oneLine;
-  return escapeMarkdown(cut);
+  return safeTitle(cut);
 }
 
 /** GitHub 실패를 사용자 안내 문구로 바꾸고 로그를 남긴다 (응답 본문은 로그에 넣지 않는다) */
@@ -155,13 +167,19 @@ async function handleSubmit(interaction: RoutableInteraction, project: Project):
   }
   console.log(`[issue] 이슈 생성 - project ${project.id}, ${target.repo}#${issue.number}`);
 
-  const lines = [`이슈를 만들었어요: [#${issue.number} ${escapeMarkdown(title)}](<${issue.url}>)`];
+  const lines = [`이슈를 만들었어요: ${safeTitle(title)}`, `[#${issue.number} GitHub에서 보기](<${issue.url}>)`];
+  const components: ActionRowBuilder<ButtonBuilder>[] = [];
   if (link && issue.assignees.includes(link.githubLogin)) {
     lines.push(`-# 담당자: ${escapeMarkdown(link.githubLogin)}`);
   } else if (link) {
     lines.push(`-# 담당자 지정은 안 됐어요. **${escapeMarkdown(link.githubLogin)}**이 저장소 협업자가 아닐 수 있어요.`);
+    // 다른 계정으로 잘못 연결했거나 GitHub 아이디가 바뀐 경우 다시 연결할 수 있게 한다
+    if (isGithubConnectConfigured()) {
+      lines.push("-# 다른 GitHub 계정을 쓰고 있다면 다시 연결해 주세요.");
+      components.push(new ActionRowBuilder<ButtonBuilder>().addComponents(githubAccountButton(project.id)));
+    }
   }
-  await interaction.editReply({ content: lines.join("\n"), allowedMentions: { parse: [] } });
+  await interaction.editReply({ content: lines.join("\n"), components, allowedMentions: { parse: [] } });
 }
 
 // [이슈 조회] 버튼 → 열린 이슈 최근 5개
@@ -179,7 +197,7 @@ async function handleList(interaction: RoutableInteraction, project: Project): P
         ? `**${escapeMarkdown(target.repo)}**에 열린 이슈가 없어요.`
         : [
             `**${escapeMarkdown(target.repo)}** 최근 이슈`,
-            ...issues.map((issue) => `- [#${issue.number} ${shortTitle(issue.title)}](<${issue.url}>)`),
+            ...issues.map((issue) => `- [#${issue.number}](<${issue.url}>) ${shortTitle(issue.title)}`),
           ].join("\n");
     await interaction.editReply({ content, allowedMentions: { parse: [] } });
   } catch (error) {

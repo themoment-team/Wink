@@ -273,12 +273,17 @@ export const handleCallback: RequestHandler = async (req, res) => {
 
   const consumed = await consumeState(state, "github_user");
   const flow = takeFlow(state);
+  // 계정 연결(7)은 연결이 끝난 패널에서 시작하므로 [GitHub 연결] 버튼이 없다
+  const retryButton = flow?.kind === "account" ? "[이슈 생성]" : "[GitHub 연결]";
 
   if (error === "access_denied") {
-    if (flow) await flow.interaction.editReply({ content: EXPIRED_MESSAGE, components: [] }).catch(() => undefined);
-    return sendFail(res, "GitHub 로그인을 취소했어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
+    if (flow) {
+      const expired = flow.kind === "account" ? "GitHub 로그인을 취소했어요. [이슈 생성]을 다시 눌러 주세요." : EXPIRED_MESSAGE;
+      await flow.interaction.editReply({ content: expired, components: [] }).catch(() => undefined);
+    }
+    return sendFail(res, `GitHub 로그인을 취소했어요. 디스코드에서 ${retryButton}을 다시 눌러 주세요.`);
   }
-  if (!consumed) return sendFail(res, "링크가 만료됐어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
+  if (!consumed) return sendFail(res, `링크가 만료됐어요. 디스코드에서 ${retryButton}을 다시 눌러 주세요.`);
   if (typeof code === "string" && code.length > 0 && flow?.kind === "account") {
     return finishAccountLink(res, code, consumed.discordUserId, flow);
   }

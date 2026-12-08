@@ -145,6 +145,13 @@ export class NotionClient {
     };
   }
 
+  async createTask(token: string, dataSourceId: string, title: string): Promise<void> {
+    await this.request("/pages", `Bearer ${token}`, {
+      parent: { type: "data_source_id", data_source_id: dataSourceId },
+      properties: { "테스크": { title: [text(title)] } },
+    });
+  }
+
   async createTemplate(token: string, pageId: string, projectKey: string, allowNewBoard = false) {
     const auth = `Bearer ${token}`;
     const marker = `Wink 프로젝트 ID ${projectKey}`;

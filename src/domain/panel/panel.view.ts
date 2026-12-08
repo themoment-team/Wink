@@ -9,10 +9,6 @@ export interface PanelMessage {
   components: ActionRowBuilder<ButtonBuilder>[];
 }
 
-export function isNotionConnected(project: Project): boolean {
-  return project.notionDatabaseId != null;
-}
-
 function connectedRepo(project: Project): string | null {
   return project.githubInstallationId != null ? project.githubRepo : null;
 }

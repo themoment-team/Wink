@@ -145,15 +145,19 @@ export class NotionClient {
     };
   }
 
-  async tasks(token: string, dataSourceId: string) {
-    const result = await this.request<{ results: TaskPage[] }>(
-      `/data_sources/${dataSourceId}/query`, `Bearer ${token}`, { page_size: 25 },
+  async tasks(token: string, dataSourceId: string, cursor?: string) {
+    const result = await this.request<{ results: TaskPage[]; next_cursor: string | null }>(
+      `/data_sources/${dataSourceId}/query`, `Bearer ${token}`,
+      { page_size: 25, ...(cursor ? { start_cursor: cursor } : {}) },
     );
-    return result.results.map((page) => ({
-      id: page.id,
-      title: Object.values(page.properties).find((property) => property.type === "title")
-        ?.title?.map((part) => part.plain_text).join("") || "제목 없음",
-    }));
+    return {
+      tasks: result.results.map((page) => ({
+        id: page.id,
+        title: Object.values(page.properties).find((property) => property.type === "title")
+          ?.title?.map((part) => part.plain_text).join("") || "제목 없음",
+      })),
+      cursor: result.next_cursor,
+    };
   }
 
   async createTask(token: string, dataSourceId: string, title: string): Promise<void> {

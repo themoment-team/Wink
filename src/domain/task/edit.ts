@@ -15,17 +15,36 @@ import { NotionClient } from "../notion/notion.client.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
-const sessions = new Map<string, { userId: string; tasks: Map<string, { id: string; title: string }>; selected?: { id: string; title: string }; expiresAt: number }>();
+const sessions = new Map<string, {
+  userId: string;
+  databaseId: string | null;
+  dataSourceId: string | null;
+  tasks: Map<string, { id: string; title: string }>;
+  selected?: { id: string; title: string };
+  expiresAt: number;
+}>();
 const activeSessions = new Map<string, string>();
 const sessionKey = (projectId: number, userId: string) => `${projectId}:${userId}`;
 
-function createSession(projectId: number, userId: string, tasks: { id: string; title: string }[]): string {
+function createSession(
+  projectId: number,
+  userId: string,
+  databaseId: string | null,
+  dataSourceId: string | null,
+  tasks: { id: string; title: string }[],
+): string {
   const key = sessionKey(projectId, userId);
   const previous = activeSessions.get(key);
   if (previous) sessions.delete(previous);
   const id = randomUUID();
   activeSessions.set(key, id);
-  sessions.set(id, { userId, tasks: new Map(tasks.map((task) => [task.id, task])), expiresAt: Date.now() + 10 * 60_000 });
+  sessions.set(id, {
+    userId,
+    databaseId,
+    dataSourceId,
+    tasks: new Map(tasks.map((task) => [task.id, task])),
+    expiresAt: Date.now() + 10 * 60_000,
+  });
   return id;
 }
 
@@ -69,7 +88,9 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
       await interaction.editReply({ content: "보드에 태스크가 없어요.", components: [] });
       return;
     }
-    const sessionId = createSession(projectId, interaction.user.id, tasks);
+    const sessionId = createSession(
+      projectId, interaction.user.id, project.notionDatabaseId, project.notionDataSourceId, tasks,
+    );
     const menu = new StringSelectMenuBuilder().setCustomId(buildCustomId("task-edit", `select-${sessionId}`, projectId))
       .setPlaceholder("수정할 태스크 선택")
       .addOptions(tasks.map(({ id, title }) => ({ label: title.slice(0, 100), value: id })));
@@ -106,6 +127,11 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
   if (step === "submit" && interaction.isModalSubmit()) {
     const selected = session.selected;
     const title = interaction.fields.getTextInputValue("title").replace(/\s+/g, " ").trim();
+    if (session.databaseId !== project.notionDatabaseId || session.dataSourceId !== project.notionDataSourceId) {
+      endSession(id, key);
+      await interaction.reply({ ...privateReply, content: "태스크 보드가 바뀌었어요. 새 패널에서 다시 시작해 주세요." });
+      return;
+    }
     if (!selected || !title || !project.notionDataSourceId) {
       endSession(id, key);
       await interaction.reply({ ...privateReply, content: "수정 요청이 올바르지 않아요. 다시 시작해 주세요." });

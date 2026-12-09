@@ -2,10 +2,16 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  LabelBuilder,
   MessageFlags,
+  ModalBuilder,
   PermissionFlagsBits,
   StringSelectMenuBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  type Client,
   type MessageComponentInteraction,
+  type ModalSubmitInteraction,
 } from "discord.js";
 import type { RequestHandler, Response } from "express";
 import type { Project } from "../../generated/prisma/client.js";
@@ -19,9 +25,12 @@ import {
   buildUserAuthorizeUrl,
   getAppSlug,
   getInstallation,
+  githubErrorMessage,
   isGithubConnectConfigured,
+  isRateLimited,
   listRepos,
   verifyUserInstallations,
+  type GithubUser,
 } from "./github.client.js";
 
 /**
@@ -36,6 +45,8 @@ import {
  *      (Setup URL의 installation_id는 주소창에서 바꿀 수 있어서 그대로 믿지 않는다)
  *    → 1)의 안내 메시지를 저장소 선택 메뉴로 바꿈 (저장소가 1개면 선택 없이 바로 연결)
  * 4) 저장소 선택 (github:repo:<projectId>) → installationId·githubRepo를 함께 저장, 패널 다시 그리기
+ *    메뉴에 다 못 넣는 저장소(26번째 이후)는 [저장소 이름으로 찾기](github:search → github:searchSubmit)로 고른다.
+ *    메뉴를 띄울 때의 연결 상태와 DB가 같을 때만 저장한다 (예전 메뉴가 그사이 바뀐 연결을 덮어쓰지 않게)
  *
  * 저장소 변경 (이미 연결된 패널)
  * 5) [GitHub 레포 변경] (github:change:<projectId>, 서버 관리 권한 필요)
@@ -45,6 +56,9 @@ import {
  *       허용 범위는 앱을 설치한 GitHub 계정이 설치할 때 정한 것이다)
  * 6) [다른 계정의 저장소로 변경] (github:reinstall:<projectId>)
  *    → 다른 계정·조직의 저장소로 옮길 때. 1)~4)를 그대로 다시 진행한다
+ *
+ * 내 GitHub 계정 연결 (이슈 담당자 지정용)
+ * 7) [GitHub 계정 연결] (github:account:<projectId>) → GitHub 로그인 → 3)과 같은 Callback URL → github_user_link 저장
  *
  * 2)~4)에서 1)의 안내 메시지를 고치려면 버튼 interaction이 필요해서 메모리에 들고 있는다.
  * 디스코드 interaction 토큰은 15분, state는 10분 유효하므로 흐름이 살아 있는 동안은 항상 고칠 수 있다.
@@ -63,6 +77,8 @@ const SELECT_VALUE_MAX = 100;
 const EXPIRED_MESSAGE = "이 연결 요청은 만료됐어요. 패널에서 다시 시작해 주세요.";
 
 interface Flow {
+  /** install: 1)~4) 저장소 연결, account: 7) 내 GitHub 계정 연결 */
+  kind: "install" | "account";
   projectId: number;
   /** 1)의 버튼 interaction (안내 메시지를 고치는 데 쓴다) */
   interaction: MessageComponentInteraction;
@@ -74,9 +90,20 @@ interface Flow {
 /** state → 진행 중인 흐름 (1)~3)) */
 const flows = new Map<string, Flow>();
 
+/** 선택 메뉴를 띄울 때의 project 연결 상태. 고를 때 그사이 바뀌었으면 저장하지 않는다 */
+interface ConnectionSnapshot {
+  installationId: bigint | null;
+  repo: string | null;
+}
+
 interface Selection {
   installationId: bigint;
+  base: ConnectionSnapshot;
   expiresAt: number;
+}
+
+function snapshotOf(project: Project): ConnectionSnapshot {
+  return { installationId: project.githubInstallationId, repo: project.githubRepo };
 }
 
 /** "projectId:discordUserId" → 검증을 마친 설치 (4) 저장소 선택 대기) */
@@ -106,7 +133,8 @@ function takeFlow(state: unknown): Flow | null {
 /** 같은 패널에서 먼저 시작한 연결 흐름을 끝내고 그 안내 메시지를 만료로 바꾼다 */
 function cancelFlowsOf(projectId: number): void {
   for (const [state, flow] of flows) {
-    if (flow.projectId !== projectId) continue;
+    // 계정 연결은 사람마다 따로 진행하므로 저장소 연결을 다시 시작해도 끊지 않는다
+    if (flow.projectId !== projectId || flow.kind !== "install") continue;
     flows.delete(state);
     void flow.interaction.editReply({ content: EXPIRED_MESSAGE, components: [] }).catch(() => undefined);
   }
@@ -175,7 +203,7 @@ async function startInstallFlow(interaction: MessageComponentInteraction, projec
   await ensureGuild(guildId); // oauth_state의 FK
   const state = await createState("github_install", guildId, interaction.user.id);
   cancelFlowsOf(project.id);
-  flows.set(state, { projectId: project.id, interaction, expiresAt: Date.now() + STATE_TTL_MS });
+  flows.set(state, { kind: "install", projectId: project.id, interaction, expiresAt: Date.now() + STATE_TTL_MS });
 
   const url = `https://github.com/apps/${encodeURIComponent(slug)}/installations/new?state=${state}`;
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -246,19 +274,31 @@ function repoSelectRow(
   return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
 }
 
-/** 설치 ID와 저장소를 함께 project에 저장하고 패널을 다시 그린다 */
+const CONNECTION_CHANGED_MESSAGE = "그사이 다른 사람이 GitHub 연결을 바꿨어요. 패널에서 다시 시작해 주세요.";
+
+/**
+ * 설치 ID와 저장소를 함께 project에 저장하고 패널을 다시 그린다.
+ * 연결 상태가 base(메뉴를 띄울 때 상태)와 같을 때만 저장하고, 그사이 바뀌었으면 false를 반환한다
+ * (다른 관리자가 다시 연결한 뒤 예전 메뉴에서 골라 새 연결을 덮어쓰는 것을 막는다)
+ */
 async function connectRepo(
-  interaction: MessageComponentInteraction,
+  client: Client,
   projectId: number,
   installationId: bigint,
   fullName: string,
-): Promise<void> {
-  await prisma.project.update({
-    where: { id: projectId },
+  base: ConnectionSnapshot,
+): Promise<boolean> {
+  const { count } = await prisma.project.updateMany({
+    where: { id: projectId, githubInstallationId: base.installationId, githubRepo: base.repo },
     data: { githubInstallationId: installationId, githubRepo: fullName },
   });
-  await refreshPanel(interaction.client, projectId);
+  if (count === 0) {
+    console.warn(`[github] 저장소 연결 취소: 그사이 연결이 바뀜 (project ${projectId})`);
+    return false;
+  }
+  await refreshPanel(client, projectId);
   console.log(`[github] 저장소 연결 (project ${projectId}, installation ${installationId}, repo ${fullName})`);
+  return true;
 }
 
 export const handleCallback: RequestHandler = async (req, res) => {
@@ -266,12 +306,20 @@ export const handleCallback: RequestHandler = async (req, res) => {
 
   const consumed = await consumeState(state, "github_user");
   const flow = takeFlow(state);
+  // 계정 연결(7)은 연결이 끝난 패널에서 시작하므로 [GitHub 연결] 버튼이 없다
+  const retryButton = flow?.kind === "account" ? "[이슈 생성]" : "[GitHub 연결]";
 
   if (error === "access_denied") {
-    if (flow) await flow.interaction.editReply({ content: EXPIRED_MESSAGE, components: [] }).catch(() => undefined);
-    return sendFail(res, "GitHub 로그인을 취소했어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
+    if (flow) {
+      const expired = flow.kind === "account" ? "GitHub 로그인을 취소했어요. [이슈 생성]을 다시 눌러 주세요." : EXPIRED_MESSAGE;
+      await flow.interaction.editReply({ content: expired, components: [] }).catch(() => undefined);
+    }
+    return sendFail(res, `GitHub 로그인을 취소했어요. 디스코드에서 ${retryButton}을 다시 눌러 주세요.`);
   }
-  if (!consumed) return sendFail(res, "링크가 만료됐어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
+  if (!consumed) return sendFail(res, `링크가 만료됐어요. 디스코드에서 ${retryButton}을 다시 눌러 주세요.`);
+  if (typeof code === "string" && code.length > 0 && flow?.kind === "account") {
+    return finishAccountLink(res, code, consumed.discordUserId, flow);
+  }
   if (!flow || flow.installationId === undefined) {
     return sendFail(res, "디스코드에서 [GitHub 연결]을 한 번 더 눌러 주세요.", "다시 시도해 주세요");
   }
@@ -292,13 +340,8 @@ export const handleCallback: RequestHandler = async (req, res) => {
     return sendFail(res, "패널을 찾을 수 없어요. 패널을 다시 올려 주세요.");
   }
 
-  // 확인된 GitHub 계정을 디스코드 사용자와 연결해 둔다 (이슈 담당자 지정에 쓸 수 있다)
-  const discordUserId = toBigIntId(consumed.discordUserId);
-  await prisma.githubUserLink.upsert({
-    where: { discordUserId },
-    create: { discordUserId, githubUserId: user.id, githubLogin: user.login },
-    update: { githubUserId: user.id, githubLogin: user.login, linkedAt: new Date() },
-  });
+  // 확인된 GitHub 계정을 디스코드 사용자와 연결해 둔다 (이슈 담당자 지정에 쓴다)
+  await saveUserLink(consumed.discordUserId, user);
 
   const installation = await getInstallation(installationId);
   // 디스코드 선택 메뉴 value는 100자까지라, 넘는 저장소는 고를 수 없게 뺀다 (자르면 검증이 깨진다)
@@ -314,20 +357,27 @@ export const handleCallback: RequestHandler = async (req, res) => {
       });
     } else if (repos.length === 1) {
       const only = repos[0]!;
-      await connectRepo(interaction, project.id, installationId, only);
+      const connected = await connectRepo(interaction.client, project.id, installationId, only, snapshotOf(project));
       await interaction.editReply({
-        content: `${head}\n✅ **${only}** 저장소를 연결했어요. 이제 패널에서 이슈를 만들 수 있어요.`,
+        content: connected
+          ? `${head}\n✅ **${only}** 저장소를 연결했어요. 이제 패널에서 이슈를 만들 수 있어요.`
+          : CONNECTION_CHANGED_MESSAGE,
         components: [],
       });
     } else {
       selections.set(selectionKey(project.id, consumed.discordUserId), {
         installationId,
+        base: snapshotOf(project),
         expiresAt: Date.now() + SELECTION_TTL_MS,
       });
-      const overflow = repos.length > SELECT_MAX_OPTIONS ? `\n-# 저장소가 많아 앞의 ${SELECT_MAX_OPTIONS}개만 보여요.` : "";
+      const tooMany = repos.length > SELECT_MAX_OPTIONS;
+      const overflow = tooMany ? `\n-# ${OVERFLOW_HINT}` : "";
       await interaction.editReply({
         content: `${head} 이 패널에서 이슈를 만들 저장소를 골라 주세요.\n-# ${addRepoLink}${overflow}`,
-        components: [repoSelectRow(project.id, repos.slice(0, SELECT_MAX_OPTIONS))],
+        components: [
+          repoSelectRow(project.id, repos.slice(0, SELECT_MAX_OPTIONS)),
+          ...(tooMany ? [new ActionRowBuilder<ButtonBuilder>().addComponents(searchButton(project.id))] : []),
+        ],
       });
     }
   } catch (editError) {
@@ -341,38 +391,59 @@ export const handleCallback: RequestHandler = async (req, res) => {
 // ─────────────────────────────────────────────
 // 4) 저장소 선택
 // ─────────────────────────────────────────────
-async function handleRepoSelect(interaction: RoutableInteraction, project: Project): Promise<void> {
-  if (!interaction.isStringSelectMenu()) return;
+const SEARCH_INPUT = "repo";
+const OVERFLOW_HINT = `저장소가 많아 앞의 ${SELECT_MAX_OPTIONS}개만 보여요. 목록에 없으면 [저장소 이름으로 찾기]를 눌러 주세요.`;
 
-  if (!canManage(interaction)) {
-    await interaction.update({ content: NO_PERMISSION_MESSAGE, components: [] });
-    return;
-  }
+/** 메뉴에 다 못 넣는 저장소(26번째 이후)를 이름으로 고르는 버튼 */
+function searchButton(projectId: number): ButtonBuilder {
+  return new ButtonBuilder()
+    .setCustomId(buildCustomId(GITHUB_FEATURE, "search", projectId))
+    .setLabel("저장소 이름으로 찾기")
+    .setStyle(ButtonStyle.Secondary);
+}
 
+/** 선택 메뉴·이름 입력 공통: 아직 유효한 selection을 반환한다 (만료됐으면 null) */
+function takeSelection(interaction: RoutableInteraction, project: Project): Selection | null {
   sweepExpired();
-  const key = selectionKey(project.id, interaction.user.id);
-  const selection = selections.get(key);
-  const chosen = interaction.values[0];
-  if (!selection || !chosen) {
-    await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
-    return;
-  }
+  return selections.get(selectionKey(project.id, interaction.user.id)) ?? null;
+}
 
-  await interaction.deferUpdate();
+/** 입력한 이름을 이 설치의 저장소 이름으로 맞춘다. "owner/repo" 또는 저장소 이름만 (대소문자 무시) */
+function matchRepo(repos: string[], input: string): string | null {
+  const wanted = input.trim().toLowerCase();
+  if (wanted.length === 0) return null;
+  const exact = repos.find((fullName) => fullName.toLowerCase() === wanted);
+  if (exact) return exact;
+  if (wanted.includes("/")) return null;
+  const byName = repos.filter((fullName) => repoName(fullName).toLowerCase() === wanted);
+  return byName.length === 1 ? byName[0]! : null;
+}
+
+/** 고른 저장소를 다시 확인하고 연결한다. interaction은 이미 deferUpdate 한 상태여야 한다 */
+async function applyRepoChoice(
+  interaction: MessageComponentInteraction | ModalSubmitInteraction,
+  project: Project,
+  selection: Selection,
+  input: string,
+): Promise<void> {
   // 선택지를 그대로 믿지 않고, 이 설치가 실제로 접근할 수 있는 저장소인지 다시 확인한다
   const repos = await listRepos(selection.installationId);
-  if (!repos.includes(chosen)) {
+  const chosen = matchRepo(repos, input);
+  if (!chosen) {
     await interaction.editReply({
-      content: `\`${chosen}\` 저장소에 앱 권한이 없어요. 패널에서 다시 시작해 주세요.`,
+      content: `\`${input.trim().slice(0, 100)}\` 저장소를 찾을 수 없거나 앱 권한이 없어요. 패널에서 다시 시작해 주세요.`,
       components: [],
     });
     return;
   }
 
-  selections.delete(key);
-  // project는 라우터가 이 선택 직전에 읽은 값이라, 연결돼 있었으면 바꾸기 전 저장소다
-  const previous = isGithubConnected(project) ? project.githubRepo : null;
-  await connectRepo(interaction, project.id, selection.installationId, chosen);
+  selections.delete(selectionKey(project.id, interaction.user.id));
+  const previous = selection.base.installationId !== null ? selection.base.repo : null;
+  const connected = await connectRepo(interaction.client, project.id, selection.installationId, chosen, selection.base);
+  if (!connected) {
+    await interaction.editReply({ content: CONNECTION_CHANGED_MESSAGE, components: [] });
+    return;
+  }
   await interaction.editReply({
     content:
       previous !== null && previous !== chosen
@@ -382,21 +453,88 @@ async function handleRepoSelect(interaction: RoutableInteraction, project: Proje
   });
 }
 
+async function handleRepoSelect(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isStringSelectMenu()) return;
+
+  if (!canManage(interaction)) {
+    await interaction.update({ content: NO_PERMISSION_MESSAGE, components: [] });
+    return;
+  }
+
+  const selection = takeSelection(interaction, project);
+  const chosen = interaction.values[0];
+  if (!selection || !chosen) {
+    await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
+    return;
+  }
+
+  await interaction.deferUpdate();
+  await applyRepoChoice(interaction, project, selection, chosen);
+}
+
+// [저장소 이름으로 찾기] 버튼 → 입력창
+async function handleRepoSearch(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isButton()) return;
+
+  if (!canManage(interaction)) {
+    await interaction.update({ content: NO_PERMISSION_MESSAGE, components: [] });
+    return;
+  }
+  if (!takeSelection(interaction, project)) {
+    await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
+    return;
+  }
+
+  await interaction.showModal(
+    new ModalBuilder()
+      .setCustomId(buildCustomId(GITHUB_FEATURE, "searchSubmit", project.id))
+      .setTitle("저장소 이름으로 찾기")
+      .addLabelComponents(
+        new LabelBuilder()
+          .setLabel("저장소 이름")
+          .setDescription("owner/repo 또는 저장소 이름")
+          .setTextInputComponent(
+            new TextInputBuilder()
+              .setCustomId(SEARCH_INPUT)
+              .setStyle(TextInputStyle.Short)
+              .setRequired(true)
+              .setMaxLength(SELECT_VALUE_MAX),
+          ),
+      ),
+  );
+}
+
+// 입력창 제출 → 4)와 같이 확인하고 연결
+async function handleRepoSearchSubmit(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isModalSubmit() || !interaction.isFromMessage()) return;
+
+  if (!canManage(interaction)) {
+    await interaction.update({ content: NO_PERMISSION_MESSAGE, components: [] });
+    return;
+  }
+  const selection = takeSelection(interaction, project);
+  if (!selection) {
+    await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
+    return;
+  }
+
+  await interaction.deferUpdate();
+  await applyRepoChoice(interaction, project, selection, interaction.fields.getTextInputValue(SEARCH_INPUT));
+}
+
 // ─────────────────────────────────────────────
 // 5) [GitHub 레포 변경] 버튼: 같은 설치의 다른 저장소로 바꾸기
 // ─────────────────────────────────────────────
 
 /**
- * 설치가 지워졌거나(404) 정지된(403) 경우. 이 설치로는 더 이상 저장소를 볼 수 없다.
- * 403은 속도 제한에도 오므로, 속도 제한 헤더가 있으면 설치 문제로 보지 않는다.
+ * 설치가 지워졌거나(404) 정지된(403 + "suspended") 경우. 이 설치로는 더 이상 저장소를 볼 수 없다.
+ * 403은 요청 한도에도 오므로, 원인이 분명하지 않은 403은 설치 문제로 보지 않고 일반 조회 실패로 안내한다.
  */
 function isInstallationGone(error: unknown): boolean {
-  const { status, response } = error as { status?: unknown; response?: { headers?: Record<string, unknown> } };
+  if (isRateLimited(error)) return false;
+  const { status } = error as { status?: unknown };
   if (status === 404) return true;
-  if (status !== 403) return false;
-  const headers = response?.headers ?? {};
-  const remaining = headers["x-ratelimit-remaining"];
-  return remaining !== 0 && remaining !== "0" && headers["retry-after"] === undefined;
+  return status === 403 && /suspended/i.test(githubErrorMessage(error));
 }
 
 function reinstallRow(projectId: number): ActionRowBuilder<ButtonBuilder> {
@@ -470,17 +608,21 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
     return;
   }
 
-  // 고르면 4) handleRepoSelect가 처리한다
+  // 고르면 4) handleRepoSelect(또는 이름 입력)가 처리한다
   selections.set(selectionKey(project.id, interaction.user.id), {
     installationId,
+    base: snapshotOf(project),
     expiresAt: Date.now() + SELECTION_TTL_MS,
   });
-  const overflow = choices.length > SELECT_MAX_OPTIONS ? `\n-# 저장소가 많아 앞의 ${SELECT_MAX_OPTIONS}개만 보여요.` : "";
+  const tooMany = choices.length > SELECT_MAX_OPTIONS;
+  const overflow = tooMany ? `\n-# ${OVERFLOW_HINT}` : "";
+  const buttons = reinstallRow(project.id);
+  if (tooMany) buttons.addComponents(searchButton(project.id));
   await interaction.editReply({
     content: `${head} 바꿀 저장소를 골라 주세요.\n-# ${addRepoLink}${overflow}`,
     components: [
       repoSelectRow(project.id, choices.slice(0, SELECT_MAX_OPTIONS), "바꿀 저장소를 골라 주세요"),
-      reinstallRow(project.id),
+      buttons,
     ],
   });
 }
@@ -514,6 +656,61 @@ async function handleReinstall(interaction: RoutableInteraction, project: Projec
   }
 }
 
+// ─────────────────────────────────────────────
+// 7) [GitHub 계정 연결] (github:account:<projectId>, 권한 필요 없음)
+//    → GitHub 로그인만 해서 디스코드 사용자와 GitHub 계정을 잇는다 (이슈 담당자 지정용)
+//    앱의 Callback URL은 하나라 3)과 같은 /github/callback으로 돌아오고, flow.kind로 구분한다
+// ─────────────────────────────────────────────
+async function saveUserLink(discordUserId: string, user: GithubUser): Promise<void> {
+  const id = toBigIntId(discordUserId);
+  await prisma.githubUserLink.upsert({
+    where: { discordUserId: id },
+    create: { discordUserId: id, githubUserId: user.id, githubLogin: user.login },
+    update: { githubUserId: user.id, githubLogin: user.login, linkedAt: new Date() },
+  });
+}
+
+/** 다른 도메인(이슈 등)의 안내 메시지에 붙이는 [GitHub 계정 연결] 버튼 */
+export function githubAccountButton(projectId: number): ButtonBuilder {
+  return new ButtonBuilder()
+    .setCustomId(buildCustomId(GITHUB_FEATURE, "account", projectId))
+    .setLabel("GitHub 계정 연결")
+    .setStyle(ButtonStyle.Secondary);
+}
+
+async function handleAccountLink(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isButton()) return;
+  if (!isGithubConnectConfigured()) {
+    await interaction.reply({ content: "이 봇에는 GitHub App 설정이 없어요. 관리자에게 알려 주세요.", flags: MessageFlags.Ephemeral });
+    return;
+  }
+
+  // 버튼이 붙은 안내 메시지를 로그인 링크로 바꾸고, 로그인이 끝나면 이 메시지를 결과로 고친다
+  await interaction.deferUpdate();
+  const guildId = toStringId(project.guildId);
+  await ensureGuild(guildId); // oauth_state의 FK
+  const state = await createState("github_user", guildId, interaction.user.id);
+  flows.set(state, { kind: "account", projectId: project.id, interaction, expiresAt: Date.now() + STATE_TTL_MS });
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setLabel("GitHub 로그인").setStyle(ButtonStyle.Link).setURL(buildUserAuthorizeUrl(state)),
+  );
+  await interaction.editReply({
+    content: "아래 버튼으로 GitHub에 로그인하면 계정이 연결돼요. 이후 만드는 이슈의 담당자로 지정돼요.\n-# 링크는 10분 동안 쓸 수 있어요.",
+    components: [row],
+  });
+}
+
+async function finishAccountLink(res: Response, code: string, discordUserId: string, flow: Flow): Promise<void> {
+  const { user } = await verifyUserInstallations(code);
+  await saveUserLink(discordUserId, user);
+  console.log(`[github] 계정 연결 (discord ${discordUserId}, github ${user.login})`);
+  await flow.interaction
+    .editReply({ content: `✅ GitHub 계정 **${user.login}**을 연결했어요. 이제 [이슈 생성]을 누르면 담당자로 지정돼요.`, components: [] })
+    .catch(() => undefined);
+  sendResultPage(res, { success: true, title: "GitHub 계정 연결 완료", message: "디스코드로 돌아가세요." });
+}
+
 export async function handleGithubInteraction(
   interaction: RoutableInteraction,
   action: string,
@@ -522,6 +719,9 @@ export async function handleGithubInteraction(
   if (!project) return;
   if (action === "connect") await handleConnect(interaction, project);
   else if (action === "repo") await handleRepoSelect(interaction, project);
+  else if (action === "search") await handleRepoSearch(interaction, project);
+  else if (action === "searchSubmit") await handleRepoSearchSubmit(interaction, project);
   else if (action === "change") await handleChange(interaction, project);
   else if (action === "reinstall") await handleReinstall(interaction, project);
+  else if (action === "account") await handleAccountLink(interaction, project);
 }

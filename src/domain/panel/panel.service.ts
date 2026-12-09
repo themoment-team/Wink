@@ -301,6 +301,7 @@ export function postPanel(channel: PanelChannel): Promise<PostPanelResult> {
 /**
  * 봇 시작 시 점검 (ClientReady에서 호출)
  * 꺼져 있는 동안 지워진 패널 채널의 project와, 전송 결과를 모른 채 남은 보류 project를 정리한다.
+ * 살아 있는 패널은 지금 코드의 버튼 구성으로 다시 그린다 (배포로 버튼이 바뀌어도 반영되도록).
  * 패널은 새로 올리지 않는다. 에러는 로그만 남기고 throw 하지 않는다.
  */
 export async function checkPanelsOnStartup(client: Client<true>): Promise<void> {
@@ -317,7 +318,7 @@ export async function checkPanelsOnStartup(client: Client<true>): Promise<void> 
       await runExclusive(guildId, async () => {
         // 대기하는 동안 바뀌었을 수 있으므로 차례가 오면 다시 읽는다
         const latest = await prisma.project.findUnique({ where: { id: project.id } });
-        if (latest) await checkPanel(guild, latest, false);
+        if (latest) await checkPanel(guild, latest, true);
       });
     } catch (error) {
       console.error(`[panel] 패널 확인 실패 (guild ${guildId}, project ${project.id}):`, errorMessage(error));

@@ -145,6 +145,34 @@ export class NotionClient {
     };
   }
 
+  async tasks(token: string, dataSourceId: string) {
+    const result = await this.request<{ results: TaskPage[] }>(
+      `/data_sources/${dataSourceId}/query`, `Bearer ${token}`, { page_size: 25 },
+    );
+    return result.results.map((page) => ({
+      id: page.id,
+      title: Object.values(page.properties).find((property) => property.type === "title")
+        ?.title?.map((part) => part.plain_text).join("") || "제목 없음",
+    }));
+  }
+
+  async createTask(token: string, dataSourceId: string, title: string): Promise<void> {
+    await this.request("/pages", `Bearer ${token}`, {
+      parent: { type: "data_source_id", data_source_id: dataSourceId },
+      properties: { "테스크": { title: [text(title)] } },
+    });
+  }
+
+  async updateTask(token: string, pageId: string, title: string): Promise<void> {
+    await this.request(`/pages/${pageId}`, `Bearer ${token}`, {
+      properties: { "테스크": { title: [text(title)] } },
+    }, "PATCH");
+  }
+
+  async deleteTask(token: string, pageId: string): Promise<void> {
+    await this.request(`/pages/${pageId}`, `Bearer ${token}`, { in_trash: true }, "PATCH");
+  }
+
   async createTemplate(token: string, pageId: string, projectKey: string, allowNewBoard = false) {
     const auth = `Bearer ${token}`;
     const marker = `Wink 프로젝트 ID ${projectKey}`;
@@ -333,4 +361,9 @@ type Block = {
   child_page?: { title: string };
   child_database?: { title: string };
   paragraph?: { rich_text: { plain_text: string }[] };
+};
+
+type TaskPage = {
+  id: string;
+  properties: Record<string, { type: string; title?: { plain_text: string }[] }>;
 };

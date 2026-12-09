@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   ActionRowBuilder,
   ModalBuilder,
@@ -14,8 +15,37 @@ import { NotionClient } from "../notion/notion.client.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
-const sessions = new Map<string, { tasks: Map<string, { id: string; title: string }>; expiresAt: number }>();
+const sessions = new Map<string, { userId: string; tasks: Map<string, { id: string; title: string }>; selected?: { id: string; title: string }; expiresAt: number }>();
+const activeSessions = new Map<string, string>();
 const sessionKey = (projectId: number, userId: string) => `${projectId}:${userId}`;
+
+function createSession(projectId: number, userId: string, tasks: { id: string; title: string }[]): string {
+  const key = sessionKey(projectId, userId);
+  const previous = activeSessions.get(key);
+  if (previous) sessions.delete(previous);
+  const id = randomUUID();
+  activeSessions.set(key, id);
+  sessions.set(id, { userId, tasks: new Map(tasks.map((task) => [task.id, task])), expiresAt: Date.now() + 10 * 60_000 });
+  return id;
+}
+
+function sessionFromAction(action: string, prefix: string, projectId: number, userId: string) {
+  if (!action.startsWith(`${prefix}-`)) return null;
+  const id = action.slice(prefix.length + 1);
+  const key = sessionKey(projectId, userId);
+  const session = sessions.get(id);
+  if (!session || session.userId !== userId || session.expiresAt <= Date.now() || activeSessions.get(key) !== id) {
+    sessions.delete(id);
+    if (activeSessions.get(key) === id) activeSessions.delete(key);
+    return null;
+  }
+  return { id, key, session };
+}
+
+function endSession(id: string, key: string): void {
+  sessions.delete(id);
+  if (activeSessions.get(key) === id) activeSessions.delete(key);
+}
 
 registerHandler("task-edit", async (interaction, action, projectId, project) => {
   if (projectId === null || !project) return;
@@ -39,10 +69,8 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
       await interaction.editReply({ content: "보드에 태스크가 없어요.", components: [] });
       return;
     }
-    sessions.set(sessionKey(projectId, interaction.user.id), {
-      tasks: new Map(tasks.map((task) => [task.id, task])), expiresAt: Date.now() + 10 * 60_000,
-    });
-    const menu = new StringSelectMenuBuilder().setCustomId(buildCustomId("task-edit", "select", projectId))
+    const sessionId = createSession(projectId, interaction.user.id, tasks);
+    const menu = new StringSelectMenuBuilder().setCustomId(buildCustomId("task-edit", `select-${sessionId}`, projectId))
       .setPlaceholder("수정할 태스크 선택")
       .addOptions(tasks.map(({ id, title }) => ({ label: title.slice(0, 100), value: id })));
     await interaction.editReply({ content: "수정할 태스크를 골라 주세요.",
@@ -50,45 +78,48 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
     return;
   }
 
-  const key = sessionKey(projectId, interaction.user.id);
-  const session = sessions.get(key);
-  if (!session || session.expiresAt <= Date.now()) {
-    sessions.delete(key);
+  const step = action.slice(0, action.indexOf("-") < 0 ? action.length : action.indexOf("-"));
+  const active = sessionFromAction(action, step, projectId, interaction.user.id);
+  if (!active) {
     if (interaction.isStringSelectMenu() || interaction.isModalSubmit()) {
-      await interaction.reply({ ...privateReply, content: "요청이 만료됐어요. 패널에서 다시 시작해 주세요." });
+      await interaction.reply({ ...privateReply, content: "이 화면의 요청은 만료됐어요. 패널에서 다시 시작해 주세요." });
     }
     return;
   }
-  if (action === "select" && interaction.isStringSelectMenu()) {
+  const { id, key, session } = active;
+
+  if (step === "select" && interaction.isStringSelectMenu()) {
     const selected = session.tasks.get(interaction.values[0] ?? "");
     if (!selected) {
       await interaction.reply({ ...privateReply, content: "태스크 목록이 바뀌었어요. 다시 시작해 주세요." });
       return;
     }
+    session.selected = selected;
     const title = new TextInputBuilder().setCustomId("title").setLabel("태스크 이름")
       .setStyle(TextInputStyle.Short).setMinLength(1).setMaxLength(200).setRequired(true)
       .setValue(selected.title.slice(0, 200));
-    const modal = new ModalBuilder().setCustomId(buildCustomId("task-edit", "submit", projectId))
+    const modal = new ModalBuilder().setCustomId(buildCustomId("task-edit", `submit-${id}`, projectId))
       .setTitle("태스크 수정").addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(title));
-    session.tasks = new Map([[selected.id, selected]]);
     await interaction.showModal(modal);
     return;
   }
-  if (action === "submit" && interaction.isModalSubmit()) {
-    const selected = session.tasks.values().next().value as { id: string; title: string } | undefined;
+  if (step === "submit" && interaction.isModalSubmit()) {
+    const selected = session.selected;
     const title = interaction.fields.getTextInputValue("title").replace(/\s+/g, " ").trim();
     if (!selected || !title || !project.notionDataSourceId) {
+      endSession(id, key);
       await interaction.reply({ ...privateReply, content: "수정 요청이 올바르지 않아요. 다시 시작해 주세요." });
       return;
     }
     const connection = await prisma.notionConnection.findUnique({ where: { guildId: project.guildId } });
     if (!connection) {
+      endSession(id, key);
       await interaction.reply({ ...privateReply, content: "노션 연결을 확인할 수 없어요. 노션 설정에서 다시 연결해 주세요." });
       return;
     }
     await interaction.deferReply(privateReply);
     await notion.updateTask(decrypt(connection.accessToken), selected.id, title);
-    sessions.delete(key);
+    endSession(id, key);
     await interaction.editReply({ content: `태스크 이름을 **${escapeMarkdown(title)}**(으)로 바꿨어요.` });
   }
 });

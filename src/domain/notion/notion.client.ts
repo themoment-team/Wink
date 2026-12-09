@@ -145,6 +145,15 @@ export class NotionClient {
     };
   }
 
+  async taskDataSourceId(token: string, databaseId: string): Promise<string> {
+    const database = await this.request<Template>(`/databases/${databaseId}`, `Bearer ${token}`);
+    const [dataSource] = database.data_sources;
+    if (database.data_sources.length !== 1 || !dataSource) {
+      throw new Error("테스크 보드의 데이터 소스를 하나로 확인할 수 없습니다.");
+    }
+    return dataSource.id;
+  }
+
   async tasks(token: string, dataSourceId: string, cursor?: string) {
     const result = await this.request<{ results: TaskPage[]; next_cursor: string | null }>(
       `/data_sources/${dataSourceId}/query`, `Bearer ${token}`,

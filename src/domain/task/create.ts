@@ -4,11 +4,11 @@ import {
   MessageFlags,
   TextInputBuilder,
   TextInputStyle,
+  escapeMarkdown,
 } from "discord.js";
-import { prisma } from "../../global/db/index.js";
 import { buildCustomId, registerHandler } from "../../global/interaction/index.js";
-import { decrypt } from "../../global/util/crypto.js";
 import { NotionClient } from "../notion/notion.client.js";
+import { taskContext } from "./task.context.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
@@ -34,16 +34,12 @@ registerHandler("task-create", async (interaction, action, projectId, project) =
     await interaction.reply({ ...privateReply, content: "태스크 이름을 입력해 주세요." });
     return;
   }
-  if (!project.notionDataSourceId) {
-    await interaction.reply({ ...privateReply, content: "먼저 노션을 연결하고 테스크 보드를 설정해 주세요." });
-    return;
-  }
-  const connection = await prisma.notionConnection.findUnique({ where: { guildId: project.guildId } });
-  if (!connection) {
-    await interaction.reply({ ...privateReply, content: "노션 연결을 확인할 수 없어요. 노션 설정에서 다시 연결해 주세요." });
-    return;
-  }
   await interaction.deferReply(privateReply);
-  await notion.createTask(decrypt(connection.accessToken), project.notionDataSourceId, title);
-  await interaction.editReply({ content: `**${title.replace(/[\\*_`~|>]/g, "\\$&")}** 태스크를 만들었어요.` });
+  const context = await taskContext(project);
+  if (!context) {
+    await interaction.editReply({ content: "노션 연결과 테스크 보드를 확인해 주세요." });
+    return;
+  }
+  await notion.createTask(context.token, context.dataSourceId, title);
+  await interaction.editReply({ content: `**${escapeMarkdown(title)}** 태스크를 만들었어요.` });
 });

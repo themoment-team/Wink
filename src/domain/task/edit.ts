@@ -10,10 +10,9 @@ import {
   TextInputStyle,
   escapeMarkdown,
 } from "discord.js";
-import { prisma } from "../../global/db/index.js";
 import { buildCustomId, registerHandler } from "../../global/interaction/index.js";
-import { decrypt } from "../../global/util/crypto.js";
 import { NotionClient } from "../notion/notion.client.js";
+import { taskContext } from "./task.context.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
@@ -116,23 +115,23 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
       await interaction.reply({ ...privateReply, content: "현재 패널에서 다시 눌러 주세요." });
       return;
     }
-    if (!project.notionDataSourceId) {
+    if (!project.notionDatabaseId) {
       await interaction.reply({ ...privateReply, content: "먼저 노션을 연결하고 테스크 보드를 설정해 주세요." });
       return;
     }
-    const connection = await prisma.notionConnection.findUnique({ where: { guildId: project.guildId } });
-    if (!connection) {
-      await interaction.reply({ ...privateReply, content: "노션 연결을 확인할 수 없어요. 노션 설정에서 다시 연결해 주세요." });
+    await interaction.deferReply(privateReply);
+    const context = await taskContext(project);
+    if (!context) {
+      await interaction.editReply({ content: "노션 연결과 테스크 보드를 확인해 주세요.", components: [] });
       return;
     }
-    await interaction.deferReply(privateReply);
-    const page = await notion.tasks(decrypt(connection.accessToken), project.notionDataSourceId);
+    const page = await notion.tasks(context.token, context.dataSourceId);
     if (!page.tasks.length) {
       await interaction.editReply({ content: "보드에 태스크가 없어요.", components: [] });
       return;
     }
     const sessionId = createSession(
-      projectId, interaction.user.id, project.notionDatabaseId, project.notionDataSourceId, page.tasks, page.cursor,
+      projectId, interaction.user.id, context.databaseId, context.dataSourceId, page.tasks, page.cursor,
     );
     const session = sessions.get(sessionId)!;
     await showTaskPage(interaction, projectId, sessionId, session, page.tasks, page.cursor);
@@ -149,21 +148,16 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
   const { id, key, session, step } = active;
 
   if ((step === "next" || step === "prev") && interaction.isButton()) {
-    if (session.databaseId !== project.notionDatabaseId || session.dataSourceId !== project.notionDataSourceId) {
-      endSession(id, key);
-      await interaction.update({ content: "태스크 보드가 바뀌었어요. 새 패널에서 다시 시작해 주세요.", components: [] });
-      return;
-    }
     if (step === "next" && session.nextCursor) session.cursors.push(session.nextCursor);
     if (step === "prev" && session.cursors.length > 1) session.cursors.pop();
-    const connection = await prisma.notionConnection.findUnique({ where: { guildId: project.guildId } });
-    if (!connection || !project.notionDataSourceId) {
+    await interaction.deferUpdate();
+    const context = await taskContext(project);
+    if (!context || session.databaseId !== context.databaseId || session.dataSourceId !== context.dataSourceId) {
       endSession(id, key);
-      await interaction.update({ content: "노션 연결을 확인할 수 없어요. 노션 설정에서 다시 연결해 주세요.", components: [] });
+      await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요.", components: [] });
       return;
     }
-    await interaction.deferUpdate();
-    const page = await notion.tasks(decrypt(connection.accessToken), project.notionDataSourceId, session.cursors.at(-1));
+    const page = await notion.tasks(context.token, context.dataSourceId, session.cursors.at(-1));
     session.expiresAt = Date.now() + 10 * 60_000;
     await showTaskPage(interaction, projectId, id, session, page.tasks, page.cursor);
     return;
@@ -193,24 +187,19 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
   if (step === "submit" && interaction.isModalSubmit()) {
     const selected = session.selected;
     const title = interaction.fields.getTextInputValue("title").replace(/\s+/g, " ").trim();
-    if (session.databaseId !== project.notionDatabaseId || session.dataSourceId !== project.notionDataSourceId) {
-      endSession(id, key);
-      await interaction.reply({ ...privateReply, content: "태스크 보드가 바뀌었어요. 새 패널에서 다시 시작해 주세요." });
-      return;
-    }
-    if (!selected || !title || !project.notionDataSourceId) {
+    if (!selected || !title) {
       endSession(id, key);
       await interaction.reply({ ...privateReply, content: "수정 요청이 올바르지 않아요. 다시 시작해 주세요." });
       return;
     }
-    const connection = await prisma.notionConnection.findUnique({ where: { guildId: project.guildId } });
-    if (!connection) {
+    await interaction.deferReply(privateReply);
+    const context = await taskContext(project);
+    if (!context || session.databaseId !== context.databaseId || session.dataSourceId !== context.dataSourceId) {
       endSession(id, key);
-      await interaction.reply({ ...privateReply, content: "노션 연결을 확인할 수 없어요. 노션 설정에서 다시 연결해 주세요." });
+      await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요." });
       return;
     }
-    await interaction.deferReply(privateReply);
-    await notion.updateTask(decrypt(connection.accessToken), selected.id, title);
+    await notion.updateTask(context.token, selected.id, title);
     endSession(id, key);
     await interaction.editReply({ content: `태스크 이름을 **${escapeMarkdown(title)}**(으)로 바꿨어요.` });
   }

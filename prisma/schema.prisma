@@ -46,6 +46,19 @@ model NotionConnection {
   @@map("notion_connection")
 }
 
+model PanelNotionConnection {
+  projectId     Int      @id @map("project_id")
+  accessToken   String   @map("access_token")
+  workspaceId   String   @map("workspace_id")
+  workspaceName String   @map("workspace_name")
+  connectedBy   BigInt   @map("connected_by")
+  connectedAt   DateTime @default(now()) @map("connected_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("panel_notion_connection")
+}
+
 model Project {
   id                   Int      @id @default(autoincrement())
   guildId              BigInt   @map("guild_id")
@@ -61,6 +74,7 @@ model Project {
   createdAt            DateTime @default(now()) @map("created_at")
 
   guild              Guild               @relation(fields: [guildId], references: [guildId], onDelete: Cascade)
+  notionConnection   PanelNotionConnection?
   alertSubscriptions AlertSubscription[]
   issueNotifications IssueNotification[]
 

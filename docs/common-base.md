@@ -104,13 +104,17 @@ const url = `https://api.notion.com/v1/oauth/authorize?...&state=${state}`;
 ## encrypt / decrypt
 
 ```ts
+import { randomUUID } from "node:crypto";
 import { encrypt, decrypt } from "../../global/util/crypto.js";
+import { projectNotionSnapshot, saveProjectNotionConnection } from "./notion.connection.js";
 
-await prisma.notionConnection.create({
-  data: { /* ... */ accessToken: encrypt(token) },   // DB에는 암호화해서 저장
-});
-const token = decrypt(connection.accessToken);       // 쓸 때 복호화
+await saveProjectNotionConnection(
+  { id: projectId, ...projectNotionSnapshot(previousConnection) },
+  { workspaceId, workspaceName, connectedBy, scope: "panel", accessToken: encrypt(accessToken), revision: randomUUID() },
+);
+const token = decrypt(connection.accessToken);
 ```
 
 - AES-256-GCM, 키는 `.env`의 `ENCRYPTION_KEY`. **키를 바꾸면 기존 값은 복호화 불가**
+- 새 노션 연결은 패널별로 저장한다. 기존에 서버 인증으로 보드를 연결한 패널에서 다시 인증하면 공유 서버 인증을 갱신한다.
 - 결과는 `v1:iv:tag:암호문` 형태의 문자열 하나

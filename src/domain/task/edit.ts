@@ -24,6 +24,7 @@ type TaskSession = {
   cursors: (string | undefined)[];
   nextCursor: string | null;
   pageVersion: number;
+  selectionVersion: number;
   selected?: { id: string; title: string };
   expiresAt: number;
 };
@@ -52,13 +53,14 @@ function createSession(
     cursors: [undefined],
     nextCursor,
     pageVersion: 0,
+    selectionVersion: 0,
     expiresAt: Date.now() + 10 * 60_000,
   });
   return id;
 }
 
 function sessionFromAction(action: string, projectId: number, userId: string) {
-  const [step, id, rawVersion] = action.split("-");
+  const [step, id, rawVersion, rawSelectionVersion] = action.split("-");
   if (!step || !id) return null;
   const key = sessionKey(projectId, userId);
   const session = sessions.get(id);
@@ -68,6 +70,7 @@ function sessionFromAction(action: string, projectId: number, userId: string) {
     return null;
   }
   if (rawVersion !== undefined && Number(rawVersion) !== session.pageVersion) return null;
+  if (rawSelectionVersion !== undefined && Number(rawSelectionVersion) !== session.selectionVersion) return null;
   return { id, key, session, step };
 }
 
@@ -175,11 +178,13 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
       return;
     }
     session.selected = selected;
-    session.pageVersion += 1;
+    session.selectionVersion += 1;
     const title = new TextInputBuilder().setCustomId("title").setLabel("태스크 이름")
       .setStyle(TextInputStyle.Short).setMinLength(1).setMaxLength(200).setRequired(true)
       .setValue(selected.title.slice(0, 200));
-    const modal = new ModalBuilder().setCustomId(buildCustomId("task-edit", `submit-${id}-${session.pageVersion}`, projectId))
+    const modal = new ModalBuilder().setCustomId(buildCustomId(
+      "task-edit", `submit-${id}-${session.pageVersion}-${session.selectionVersion}`, projectId,
+    ))
       .setTitle("태스크 수정").addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(title));
     await interaction.showModal(modal);
     return;

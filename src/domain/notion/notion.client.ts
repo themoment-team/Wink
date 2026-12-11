@@ -145,6 +145,47 @@ export class NotionClient {
     };
   }
 
+  async taskDataSourceId(token: string, databaseId: string): Promise<string> {
+    const database = await this.request<Template>(`/databases/${databaseId}`, `Bearer ${token}`);
+    const [dataSource] = database.data_sources;
+    if (database.data_sources.length !== 1 || !dataSource) {
+      throw new Error("테스크 보드의 데이터 소스를 하나로 확인할 수 없습니다.");
+    }
+    return dataSource.id;
+  }
+
+  async tasks(token: string, dataSourceId: string, cursor?: string) {
+    const result = await this.request<{ results: TaskPage[]; next_cursor: string | null }>(
+      `/data_sources/${dataSourceId}/query`, `Bearer ${token}`,
+      { page_size: 25, ...(cursor ? { start_cursor: cursor } : {}) },
+    );
+    return {
+      tasks: result.results.map((page) => ({
+        id: page.id,
+        title: Object.values(page.properties).find((property) => property.type === "title")
+          ?.title?.map((part) => part.plain_text).join("") || "제목 없음",
+      })),
+      cursor: result.next_cursor,
+    };
+  }
+
+  async createTask(token: string, dataSourceId: string, title: string): Promise<void> {
+    await this.request("/pages", `Bearer ${token}`, {
+      parent: { type: "data_source_id", data_source_id: dataSourceId },
+      properties: { "테스크": { title: [text(title)] } },
+    });
+  }
+
+  async updateTask(token: string, pageId: string, title: string): Promise<void> {
+    await this.request(`/pages/${pageId}`, `Bearer ${token}`, {
+      properties: { "테스크": { title: [text(title)] } },
+    }, "PATCH");
+  }
+
+  async deleteTask(token: string, pageId: string): Promise<void> {
+    await this.request(`/pages/${pageId}`, `Bearer ${token}`, { in_trash: true }, "PATCH");
+  }
+
   async createTemplate(token: string, pageId: string, projectKey: string, allowNewBoard = false) {
     const auth = `Bearer ${token}`;
     const marker = `Wink 프로젝트 ID ${projectKey}`;
@@ -333,4 +374,9 @@ type Block = {
   child_page?: { title: string };
   child_database?: { title: string };
   paragraph?: { rich_text: { plain_text: string }[] };
+};
+
+type TaskPage = {
+  id: string;
+  properties: Record<string, { type: string; title?: { plain_text: string }[] }>;
 };

@@ -22,7 +22,9 @@ import "./domain/notion/index.js";
 // TODO(GitHub 담당): import "./domain/github/index.js";
 // TODO(노션 담당): import "./domain/notion/index.js";
 import "./domain/github/index.js";
-// TODO(태스크 담당): import "./domain/task/index.js";
+import "./domain/task/create.js";
+import "./domain/task/edit.js";
+import "./domain/task/delete.js";
 import "./domain/issue/index.js";
 // TODO(알림 담당): import "./domain/alert/index.js";
 // ─────────────────────────────────────────────

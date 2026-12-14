@@ -1,12 +1,8 @@
-import { randomUUID } from "node:crypto";
 import {
   ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
   ModalBuilder,
   MessageFlags,
   PermissionFlagsBits,
-  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
   escapeMarkdown,
@@ -15,103 +11,10 @@ import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
 import { taskContext } from "./task.context.js";
+import { createTaskSession, endTaskSession, showTaskPage, taskSessionFromAction } from "./task.session.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
-type TaskSession = {
-  userId: string;
-  databaseId: string | null;
-  dataSourceId: string | null;
-  tasks: Map<string, { id: string; title: string }>;
-  cursors: (string | undefined)[];
-  nextCursor: string | null;
-  pageVersion: number;
-  selectionVersion: number;
-  selected?: { id: string; title: string };
-  expiresAt: number;
-};
-const sessions = new Map<string, TaskSession>();
-const activeSessions = new Map<string, string>();
-const sessionKey = (projectId: number, userId: string) => `${projectId}:${userId}`;
-
-function createSession(
-  projectId: number,
-  userId: string,
-  databaseId: string | null,
-  dataSourceId: string | null,
-  tasks: { id: string; title: string }[],
-  nextCursor: string | null,
-): string {
-  const key = sessionKey(projectId, userId);
-  const previous = activeSessions.get(key);
-  if (previous) sessions.delete(previous);
-  const id = randomUUID().replaceAll("-", "");
-  activeSessions.set(key, id);
-  sessions.set(id, {
-    userId,
-    databaseId,
-    dataSourceId,
-    tasks: new Map(tasks.map((task) => [task.id, task])),
-    cursors: [undefined],
-    nextCursor,
-    pageVersion: 0,
-    selectionVersion: 0,
-    expiresAt: Date.now() + 10 * 60_000,
-  });
-  return id;
-}
-
-function sessionFromAction(action: string, projectId: number, userId: string) {
-  const [step, id, rawVersion, rawSelectionVersion] = action.split("-");
-  if (!step || !id) return null;
-  const key = sessionKey(projectId, userId);
-  const session = sessions.get(id);
-  if (!session || session.userId !== userId || session.expiresAt <= Date.now() || activeSessions.get(key) !== id) {
-    sessions.delete(id);
-    if (activeSessions.get(key) === id) activeSessions.delete(key);
-    return null;
-  }
-  if (rawVersion !== undefined && Number(rawVersion) !== session.pageVersion) return null;
-  if (rawSelectionVersion !== undefined && Number(rawSelectionVersion) !== session.selectionVersion) return null;
-  return { id, key, session, step };
-}
-
-function endSession(id: string, key: string): void {
-  sessions.delete(id);
-  if (activeSessions.get(key) === id) activeSessions.delete(key);
-}
-
-async function showTaskPage(
-  interaction: import("discord.js").MessageComponentInteraction,
-  projectId: number,
-  id: string,
-  session: TaskSession,
-  tasks: { id: string; title: string }[],
-  nextCursor: string | null,
-): Promise<void> {
-  session.tasks = new Map(tasks.map((task) => [task.id, task]));
-  session.nextCursor = nextCursor;
-  session.pageVersion += 1;
-  const menu = new StringSelectMenuBuilder().setCustomId(buildCustomId("task-edit", `select-${id}-${session.pageVersion}`, projectId))
-    .setPlaceholder("수정할 태스크 선택")
-    .addOptions(tasks.map(({ id: pageId, title }) => ({ label: title.slice(0, 100), value: pageId })));
-  const rows: (ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>)[] = [
-    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu),
-  ];
-  const navigation: ButtonBuilder[] = [];
-  if (session.cursors.length > 1) {
-    navigation.push(new ButtonBuilder().setCustomId(buildCustomId("task-edit", `prev-${id}-${session.pageVersion}`, projectId))
-      .setLabel("이전").setStyle(ButtonStyle.Secondary));
-  }
-  if (session.nextCursor) {
-    navigation.push(new ButtonBuilder().setCustomId(buildCustomId("task-edit", `next-${id}-${session.pageVersion}`, projectId))
-      .setLabel("다음").setStyle(ButtonStyle.Secondary));
-  }
-  navigation.push(new ButtonBuilder().setCustomId(buildCustomId("task-edit", `cancel-${id}-${session.pageVersion}`, projectId))
-    .setLabel("취소").setStyle(ButtonStyle.Secondary));
-  rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(navigation));
-  await interaction.editReply({ content: `수정할 태스크를 골라 주세요. (${session.cursors.length}페이지)`, components: rows });
-}
 
 registerTaskHandler("task-edit", async (interaction, action, projectId, project) => {
   if (projectId === null || !project) return;
@@ -139,22 +42,21 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
       await interaction.editReply({ content: "보드에 태스크가 없어요.", components: [] });
       return;
     }
-    const sessionId = createSession(
+    const session = createTaskSession(
       projectId, interaction.user.id, context.databaseId, context.dataSourceId, page.tasks, page.cursor,
     );
-    const session = sessions.get(sessionId)!;
-    await showTaskPage(interaction, projectId, sessionId, session, page.tasks, page.cursor);
+    await showTaskPage(interaction, "task-edit", session, "수정할 태스크를 골라 주세요.", "cancel");
     return;
   }
 
-  const active = sessionFromAction(action, projectId, interaction.user.id);
+  const active = taskSessionFromAction(action, projectId, interaction.user.id);
   if (!active) {
     if (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) {
       await interaction.reply({ ...privateReply, content: "이 화면의 요청은 만료됐어요. 패널에서 다시 시작해 주세요." });
     }
     return;
   }
-  const { id, key, session, step } = active;
+  const { session, key, step } = active;
 
   if ((step === "next" || step === "prev") && interaction.isButton()) {
     if (step === "next" && session.nextCursor) session.cursors.push(session.nextCursor);
@@ -162,17 +64,19 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     await interaction.deferUpdate();
     const context = await taskContext(project);
     if (!context || session.databaseId !== context.databaseId || session.dataSourceId !== context.dataSourceId) {
-      endSession(id, key);
+      endTaskSession(session);
       await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요.", components: [] });
       return;
     }
     const page = await notion.tasks(context.token, context.dataSourceId, session.cursors.at(-1));
+    session.tasks = new Map(page.tasks.map((task) => [task.id, task]));
+    session.nextCursor = page.cursor;
     session.expiresAt = Date.now() + 10 * 60_000;
-    await showTaskPage(interaction, projectId, id, session, page.tasks, page.cursor);
+    await showTaskPage(interaction, "task-edit", session, "수정할 태스크를 골라 주세요.", "cancel");
     return;
   }
   if (step === "cancel" && interaction.isButton()) {
-    endSession(id, key);
+    endTaskSession(session);
     await interaction.update({ content: "태스크 수정을 취소했어요.", components: [] });
     return;
   }
@@ -189,7 +93,7 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
       .setStyle(TextInputStyle.Short).setMinLength(1).setMaxLength(200).setRequired(true)
       .setValue(selected.title.slice(0, 200));
     const modal = new ModalBuilder().setCustomId(buildCustomId(
-      "task-edit", `submit-${id}-${session.pageVersion}-${session.selectionVersion}`, projectId,
+      "task-edit", `submit-${session.id}-${session.pageVersion}-${session.selectionVersion}`, projectId,
     ))
       .setTitle("태스크 수정").addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(title));
     await interaction.showModal(modal);
@@ -199,19 +103,19 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     const selected = session.selected;
     const title = interaction.fields.getTextInputValue("title").replace(/\s+/g, " ").trim();
     if (!selected || !title) {
-      endSession(id, key);
+      endTaskSession(session);
       await interaction.reply({ ...privateReply, content: "수정 요청이 올바르지 않아요. 다시 시작해 주세요." });
       return;
     }
     await interaction.deferReply(privateReply);
     const context = await taskContext(project);
     if (!context || session.databaseId !== context.databaseId || session.dataSourceId !== context.dataSourceId) {
-      endSession(id, key);
+      endTaskSession(session);
       await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요." });
       return;
     }
     await notion.updateTask(context.token, context.dataSourceId, selected.id, title);
-    endSession(id, key);
+    endTaskSession(session);
     await interaction.editReply({ content: `태스크 이름을 **${escapeMarkdown(title)}**(으)로 바꿨어요.` });
   }
 });

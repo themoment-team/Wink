@@ -1,7 +1,7 @@
 import { App } from "@octokit/app";
 import { config } from "../../global/config/index.js";
 import { toBigIntId } from "../../global/util/discordId.js";
-import type { AlertIssue } from "../alert/issues.js";
+import { calendarDay, type AlertIssue } from "../alert/issues.js";
 
 /** 담당자가 있는 열린 이슈를 오래된 순으로 조회하고 대상 생성 시각을 지나면 중단한다. */
 export async function listOpenIssuesForAlerts(
@@ -14,7 +14,7 @@ export async function listOpenIssuesForAlerts(
   const cutoffs = new Map<string, number>();
   for (const target of targets) {
     const login = target.githubLogin.toLowerCase();
-    const cutoff = now.getTime() - target.reminderDays * 24 * 60 * 60 * 1000;
+    const cutoff = calendarDay(now) - target.reminderDays;
     cutoffs.set(login, Math.max(cutoffs.get(login) ?? -Infinity, cutoff));
   }
   const latestCutoff = Math.max(...cutoffs.values());
@@ -26,7 +26,7 @@ export async function listOpenIssuesForAlerts(
       owner, repo, state: "open", assignee: "*", sort: "created", direction: "asc", per_page: 100, page,
     });
     for (const issue of data) {
-      const createdAt = Date.parse(issue.created_at);
+      const createdAt = calendarDay(new Date(issue.created_at));
       // 생성일 오름차순이므로 이후 페이지에도 대상이 없다.
       if (createdAt > latestCutoff) return [...issues.values()];
       if (issue.pull_request) continue;

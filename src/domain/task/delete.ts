@@ -8,8 +8,9 @@ import {
   StringSelectMenuBuilder,
   escapeMarkdown,
 } from "discord.js";
-import { buildCustomId, registerHandler } from "../../global/interaction/index.js";
+import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
+import { registerTaskHandler } from "../notion/notion.errors.js";
 import { taskContext } from "./task.context.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
@@ -106,7 +107,7 @@ async function showTaskPage(
   await interaction.editReply({ content: `삭제할 태스크를 골라 주세요. (${session.cursors.length}페이지)`, components: rows });
 }
 
-registerHandler("task-delete", async (interaction, action, projectId, project) => {
+registerTaskHandler("task-delete", async (interaction, action, projectId, project) => {
   if (projectId === null || !project) return;
   if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
     await interaction.reply({ ...privateReply, content: "서버 관리 권한이 필요해요." });

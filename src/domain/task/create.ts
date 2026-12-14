@@ -6,14 +6,15 @@ import {
   TextInputStyle,
   escapeMarkdown,
 } from "discord.js";
-import { buildCustomId, registerHandler } from "../../global/interaction/index.js";
+import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
+import { registerTaskHandler } from "../notion/notion.errors.js";
 import { taskContext } from "./task.context.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
 
-registerHandler("task-create", async (interaction, action, projectId, project) => {
+registerTaskHandler("task-create", async (interaction, action, projectId, project) => {
   if (projectId === null || !project) return;
   if (action === "create" && interaction.isButton()) {
     if (interaction.message.id !== project.panelMessageId.toString()) {

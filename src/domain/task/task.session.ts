@@ -27,6 +27,17 @@ const sessions = new Map<string, TaskSession>();
 const activeSessions = new Map<string, string>();
 const sessionKey = (projectId: number, userId: string) => `${projectId}:${userId}`;
 
+const sessionCleanup = setInterval(() => {
+  const now = Date.now();
+  for (const [id, session] of sessions) {
+    if (session.expiresAt > now) continue;
+    sessions.delete(id);
+    const key = sessionKey(session.projectId, session.userId);
+    if (activeSessions.get(key) === id) activeSessions.delete(key);
+  }
+}, 60_000);
+sessionCleanup.unref();
+
 export function createTaskSession(
   projectId: number,
   userId: string,

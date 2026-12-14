@@ -4,6 +4,8 @@ import { buildCustomId, registerHandler } from "../../global/interaction/index.j
 import { isGithubConfigured, listOpenIssuesForAlerts } from "../github/github.client.js";
 import { isNotificationDue, overdueIssues } from "./issues.js";
 
+const ALERT_SCAN_INVTERVAL = 24 * 60 * 60 * 1000;
+
 registerHandler("alert", async (interaction, action, _projectId, project) => {
   if (!project) return;
   const discordUserId = BigInt(interaction.user.id);
@@ -88,7 +90,9 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
         const subscriptions = project.alertSubscriptions.filter((s) => s.githubLogin &&
           isNotificationDue(s.lastNotifiedAt, s.notificationIntervalDays, now));
         if (!subscriptions.length) continue;
-        const issues = await listOpenIssuesForAlerts(project.githubInstallationId!, project.githubRepo!);
+        const issues = await listOpenIssuesForAlerts(project.githubInstallationId!, project.githubRepo!,
+          subscriptions.map((s) => ({ githubLogin: s.githubLogin!, reminderDays: s.reminderDays })), now);
+        if (!issues.length) continue;
         const channel = await client.channels.fetch(project.panelChannelId.toString());
         if (!channel?.isTextBased() || !channel.isSendable()) continue;
         for (const subscription of subscriptions) {
@@ -100,6 +104,8 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
           });
           if (!currentSubscription?.notifyEnabled || !currentSubscription.githubLogin ||
             !isNotificationDue(currentSubscription.lastNotifiedAt, currentSubscription.notificationIntervalDays, now)) continue;
+          // 조회 중 계정이나 경과 일수가 변경되면 다음 검사에서 새 조건으로 조회한다.
+          if (currentSubscription.githubLogin !== subscription.githubLogin || currentSubscription.reminderDays !== subscription.reminderDays) continue;
           const overdue = overdueIssues(issues, currentSubscription.githubLogin, now, currentSubscription.reminderDays);
           if (!overdue.length) continue;
           try {
@@ -127,8 +133,7 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
     running = scan().catch((error: unknown) => {
       console.error("[alert] 주기 작업 실패", error instanceof Error ? error.message : "unknown");
     }).finally(() => { running = undefined; });
-  }, 1000);
-  // }, 60 * 60 * 1000);
+  }, ALERT_SCAN_INVTERVAL);
   timer.unref();
   return async () => { stopped = true; clearInterval(timer); await running; };
 }

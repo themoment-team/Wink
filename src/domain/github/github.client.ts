@@ -2,17 +2,34 @@ import { App } from "@octokit/app";
 import { config } from "../../global/config/index.js";
 import type { AlertIssue } from "../alert/issues.js";
 
-/** 모든 열린 이슈를 페이지 끝까지 조회한다. PR은 알림 대상에서 제외한다. */
-export async function listOpenIssuesForAlerts(installationId: bigint, fullName: string): Promise<AlertIssue[]> {
+/** 담당자가 있는 열린 이슈를 오래된 순으로 조회하고 대상 생성 시각을 지나면 중단한다. */
+export async function listOpenIssuesForAlerts(
+  installationId: bigint,
+  fullName: string,
+  targets: { githubLogin: string; reminderDays: number }[],
+  now: Date,
+): Promise<AlertIssue[]> {
+  if (!targets.length) return [];
+  const cutoffs = new Map<string, number>();
+  for (const target of targets) {
+    const login = target.githubLogin.toLowerCase();
+    const cutoff = now.getTime() - target.reminderDays * 24 * 60 * 60 * 1000;
+    cutoffs.set(login, Math.max(cutoffs.get(login) ?? -Infinity, cutoff));
+  }
+  const latestCutoff = Math.max(...cutoffs.values());
   const { owner, repo } = splitFullName(fullName);
   const octokit = await getInstallationOctokit(installationId);
   const issues = new Map<number, AlertIssue>();
   for (let page = 1; ; page++) {
     const { data } = await octokit.request("GET /repos/{owner}/{repo}/issues", {
-      owner, repo, state: "open", sort: "created", direction: "asc", per_page: 100, page,
+      owner, repo, state: "open", assignee: "*", sort: "created", direction: "asc", per_page: 100, page,
     });
     for (const issue of data) {
+      const createdAt = Date.parse(issue.created_at);
+      // 생성일 오름차순이므로 이후 페이지에도 대상이 없다.
+      if (createdAt > latestCutoff) return [...issues.values()];
       if (issue.pull_request) continue;
+      if (!(issue.assignees ?? []).some((user) => createdAt <= (cutoffs.get(user.login.toLowerCase()) ?? -Infinity))) continue;
       issues.set(issue.number, { number: issue.number, createdAt: issue.created_at, assignees: (issue.assignees ?? []).map((user) => user.login) });
     }
     if (data.length < 100) break;

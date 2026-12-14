@@ -5,12 +5,12 @@ import {
   PermissionFlagsBits,
   TextInputBuilder,
   TextInputStyle,
-  escapeMarkdown,
 } from "discord.js";
 import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
 import { taskContext } from "./task.context.js";
+import { safeTaskTitle } from "./task.format.js";
 import { createTaskSession, endTaskSession, showTaskPage, taskSessionFromAction } from "./task.session.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
@@ -116,6 +116,6 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     }
     await notion.updateTask(context.token, context.dataSourceId, selected.id, title);
     endTaskSession(session);
-    await interaction.editReply({ content: `태스크 이름을 **${escapeMarkdown(title)}**(으)로 바꿨어요.` });
+    await interaction.editReply({ content: `태스크 이름을 **${safeTaskTitle(title)}**(으)로 바꿨어요.` });
   }
 });

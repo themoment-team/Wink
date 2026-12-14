@@ -4,12 +4,12 @@ import {
   ButtonStyle,
   MessageFlags,
   PermissionFlagsBits,
-  escapeMarkdown,
 } from "discord.js";
 import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
 import { taskContext } from "./task.context.js";
+import { safeTaskTitle } from "./task.format.js";
 import { createTaskSession, endTaskSession, showTaskPage, taskSessionFromAction } from "./task.session.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
@@ -95,7 +95,7 @@ registerTaskHandler("task-delete", async (interaction, action, projectId, projec
     const cancel = new ButtonBuilder()
       .setCustomId(buildCustomId("task-delete", `cancel-${session.id}-${session.pageVersion}`, projectId))
       .setLabel("취소").setStyle(ButtonStyle.Secondary);
-    await interaction.update({ content: `**${escapeMarkdown(selected.title)}** 태스크를 휴지통으로 옮길까요?`,
+    await interaction.update({ content: `**${safeTaskTitle(selected.title)}** 태스크를 휴지통으로 옮길까요?`,
       components: [new ActionRowBuilder<ButtonBuilder>().addComponents(confirm, cancel)] });
     return;
   }
@@ -120,6 +120,6 @@ registerTaskHandler("task-delete", async (interaction, action, projectId, projec
     }
     await notion.deleteTask(context.token, selected.id);
     endTaskSession(session);
-    await interaction.editReply({ content: `**${escapeMarkdown(selected.title)}** 태스크를 삭제했어요.`, components: [] });
+    await interaction.editReply({ content: `**${safeTaskTitle(selected.title)}** 태스크를 삭제했어요.`, components: [] });
   }
 });

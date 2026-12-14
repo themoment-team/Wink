@@ -4,12 +4,12 @@ import {
   MessageFlags,
   TextInputBuilder,
   TextInputStyle,
-  escapeMarkdown,
 } from "discord.js";
 import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
 import { taskContext } from "./task.context.js";
+import { safeTaskTitle } from "./task.format.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
@@ -42,5 +42,5 @@ registerTaskHandler("task-create", async (interaction, action, projectId, projec
     return;
   }
   await notion.createTask(context.token, context.dataSourceId, title);
-  await interaction.editReply({ content: `**${escapeMarkdown(title)}** 태스크를 만들었어요.` });
+  await interaction.editReply({ content: `**${safeTaskTitle(title)}** 태스크를 만들었어요.` });
 });

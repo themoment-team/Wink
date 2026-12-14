@@ -1,5 +1,24 @@
 import { App } from "@octokit/app";
 import { config } from "../../global/config/index.js";
+import type { AlertIssue } from "../alert/issues.js";
+
+/** 모든 열린 이슈를 페이지 끝까지 조회한다. PR은 알림 대상에서 제외한다. */
+export async function listOpenIssuesForAlerts(installationId: bigint, fullName: string): Promise<AlertIssue[]> {
+  const { owner, repo } = splitFullName(fullName);
+  const octokit = await getInstallationOctokit(installationId);
+  const issues = new Map<number, AlertIssue>();
+  for (let page = 1; ; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+      owner, repo, state: "open", sort: "created", direction: "asc", per_page: 100, page,
+    });
+    for (const issue of data) {
+      if (issue.pull_request) continue;
+      issues.set(issue.number, { number: issue.number, createdAt: issue.created_at, assignees: (issue.assignees ?? []).map((user) => user.login) });
+    }
+    if (data.length < 100) break;
+  }
+  return [...issues.values()];
+}
 
 /**
  * GitHub App 클라이언트

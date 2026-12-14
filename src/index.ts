@@ -1,5 +1,6 @@
 // 1) config 로드 (필수 환경변수가 없으면 여기서 종료)
 import { config } from "./global/config/index.js";
+import { startAlertScheduler } from "./domain/alert/index.js";
 import type { Server } from "node:http";
 import { Client, Events, GatewayIntentBits } from "discord.js";
 import { prisma } from "./global/db/index.js";
@@ -42,6 +43,7 @@ let server: Server | undefined;
 let client: Client | undefined;
 let cleanupTimer: NodeJS.Timeout | undefined;
 let stopping = false;
+let stopAlerts: (() => Promise<void>) | undefined;
 
 /** 종료 요청(Ctrl+C 등) 이후 시작 절차를 멈추기 위한 신호 */
 class StopRequested extends Error {}
@@ -77,6 +79,10 @@ async function closeAll(): Promise<void> {
     cleanupTimer = undefined;
   }
 
+  if (stopAlerts) {
+    await closeStep("알림 작업", stopAlerts);
+    stopAlerts = undefined;
+  }
   const discord = client;
   client = undefined;
   if (discord) await closeStep("디스코드 연결", () => discord.destroy());
@@ -118,6 +124,7 @@ async function main(): Promise<void> {
   client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
   client.once(Events.ClientReady, (readyClient) => {
+    if (!stopping) stopAlerts = startAlertScheduler(readyClient);
     console.log(`[bot] ${readyClient.user.tag} 로그인 완료`);
     void (async () => {
       // 로고 이모지를 먼저 준비해야 /패널로 올린 패널 버튼에 로고가 빠지지 않는다

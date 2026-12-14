@@ -87,11 +87,11 @@ function panelComponents({ notion, repo }: PanelState, projectId: number): Actio
     return [
       buttonRow(["taskCreate", "taskEdit", "taskDelete"], projectId),
       buttonRow(["issueCreate", "issueList"], projectId),
-      buttonRow(["notionSettings", "githubChange", "alertSubscribe"], projectId),
+      buttonRow(["notionSettings", "githubChange", "alertSubscribe", "alertSettings"], projectId),
     ];
   }
   const keys: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
-  return [buttonRow(keys, projectId)];
+  return [buttonRow([...keys, "alertSubscribe", "alertSettings"], projectId)];
 }
 
 export function buildPanelMessage(project: Project): PanelMessage {

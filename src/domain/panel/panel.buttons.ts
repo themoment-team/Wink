@@ -27,6 +27,7 @@ export const PANEL_BUTTONS = {
   issueCreate: { feature: "issue", action: "create", label: "이슈 생성", style: ButtonStyle.Primary },
   issueList: { feature: "issue", action: "list", label: "이슈 조회", style: ButtonStyle.Secondary },
   alertSubscribe: { feature: "alert", action: "subscribe", label: "알림 등록", style: ButtonStyle.Secondary },
+  alertSettings: { feature: "alert", action: "settings", label: "알림 설정", style: ButtonStyle.Secondary },
 } as const satisfies Record<string, PanelButtonDef>;
 
 export type PanelButtonKey = keyof typeof PANEL_BUTTONS;

@@ -204,7 +204,7 @@ registerHandler("task-edit", async (interaction, action, projectId, project) => 
       await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요." });
       return;
     }
-    await notion.updateTask(context.token, selected.id, title);
+    await notion.updateTask(context.token, context.dataSourceId, selected.id, title);
     endSession(id, key);
     await interaction.editReply({ content: `태스크 이름을 **${escapeMarkdown(title)}**(으)로 바꿨어요.` });
   }

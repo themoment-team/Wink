@@ -1,14 +1,15 @@
 import { ActionRowBuilder, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle, type Client } from "discord.js";
 import { prisma } from "../../global/db/index.js";
 import { buildCustomId, registerHandler } from "../../global/interaction/index.js";
+import { toBigIntId, toStringId } from "../../global/util/discordId.js";
 import { isGithubConfigured, listOpenIssuesForAlerts } from "../github/github.client.js";
 import { isNotificationDue, overdueIssues } from "./issues.js";
 
-const ALERT_SCAN_INVTERVAL = 24 * 60 * 60 * 1000;
+const ALERT_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 registerHandler("alert", async (interaction, action, _projectId, project) => {
   if (!project) return;
-  const discordUserId = BigInt(interaction.user.id);
+  const discordUserId = toBigIntId(interaction.user.id);
   const subscriptionKey = { projectId_discordUserId: { projectId: project.id, discordUserId } };
   if (action === "settings" || action === "saveSettings") {
     if (action === "settings" && interaction.isButton()) {
@@ -93,12 +94,13 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
         const issues = await listOpenIssuesForAlerts(project.githubInstallationId!, project.githubRepo!,
           subscriptions.map((s) => ({ githubLogin: s.githubLogin!, reminderDays: s.reminderDays })), now);
         if (!issues.length) continue;
-        const channel = await client.channels.fetch(project.panelChannelId.toString());
+        const channel = await client.channels.fetch(toStringId(project.panelChannelId));
         if (!channel?.isTextBased() || !channel.isSendable()) continue;
+        // 외부 API 조회 중 프로젝트가 삭제되거나 저장소 연결이 바뀌었는지 한 번 확인한다.
+        const currentProject = await prisma.project.findUnique({ where: { id: project.id } });
+        if (!currentProject || currentProject.githubRepo !== project.githubRepo || currentProject.githubInstallationId !== project.githubInstallationId) continue;
         for (const subscription of subscriptions) {
           if (stopped) return;
-          const currentProject = await prisma.project.findUnique({ where: { id: project.id } });
-          if (!currentProject || currentProject.githubRepo !== project.githubRepo || currentProject.githubInstallationId !== project.githubInstallationId) break;
           const currentSubscription = await prisma.alertSubscription.findUnique({
             where: { projectId_discordUserId: { projectId: project.id, discordUserId: subscription.discordUserId } },
           });
@@ -109,7 +111,7 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
           const overdue = overdueIssues(issues, currentSubscription.githubLogin, now, currentSubscription.reminderDays);
           if (!overdue.length) continue;
           try {
-            const userId = subscription.discordUserId.toString();
+            const userId = toStringId(subscription.discordUserId);
             const links = overdue.slice(0, 10).map((issue) => `- <https://github.com/${project.githubRepo}/issues/${issue.number}>`);
             await channel.send({
               content: `<@${userId}> 담당 이슈 중 생성 후 ${currentSubscription.reminderDays}일 이상 해결되지 않은 이슈가 ${overdue.length}개 있어요.\n${links.join("\n")}${overdue.length > 10 ? "\n(앞의 10개만 표시)" : ""}`,
@@ -133,7 +135,7 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
     running = scan().catch((error: unknown) => {
       console.error("[alert] 주기 작업 실패", error instanceof Error ? error.message : "unknown");
     }).finally(() => { running = undefined; });
-  }, ALERT_SCAN_INVTERVAL);
+  }, ALERT_SCAN_INTERVAL_MS);
   timer.unref();
   return async () => { stopped = true; clearInterval(timer); await running; };
 }

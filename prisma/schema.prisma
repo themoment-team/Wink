@@ -56,8 +56,6 @@ model Project {
   notionDataSourceId   String?  @map("notion_data_source_id")
   githubInstallationId BigInt?  @map("github_installation_id")
   githubRepo           String?  @map("github_repo") // 예: themoment-team/discord-task-bot
-  reminderDays         Int      @default(7) @map("reminder_days")
-  notifyEnabled        Boolean  @default(true) @map("notify_enabled")
   createdAt            DateTime @default(now()) @map("created_at")
 
   guild              Guild               @relation(fields: [guildId], references: [guildId], onDelete: Cascade)

@@ -1,6 +1,5 @@
 // 1) config 로드 (필수 환경변수가 없으면 여기서 종료)
 import { config } from "./global/config/index.js";
-import { startAlertScheduler } from "./domain/alert/index.js";
 import type { Server } from "node:http";
 import { Client, Events, GatewayIntentBits } from "discord.js";
 import { prisma } from "./global/db/index.js";
@@ -20,12 +19,10 @@ import {
 // 각 기능 등록 (registerHandler / registerRoute 호출하는 파일을 여기서 import)
 // startServer() 전에 import 되어야 registerRoute가 동작한다.
 import "./domain/notion/index.js";
-// TODO(GitHub 담당): import "./domain/github/index.js";
-// TODO(노션 담당): import "./domain/notion/index.js";
 import "./domain/github/index.js";
 // TODO(태스크 담당): import "./domain/task/index.js";
 import "./domain/issue/index.js";
-// TODO(알림 담당): import "./domain/alert/index.js";
+import { startAlertScheduler } from "./domain/alert/index.js";
 // ─────────────────────────────────────────────
 
 const STATE_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
@@ -79,10 +76,9 @@ async function closeAll(): Promise<void> {
     cleanupTimer = undefined;
   }
 
-  if (stopAlerts) {
-    await closeStep("알림 작업", stopAlerts);
-    stopAlerts = undefined;
-  }
+  const stopAlertScheduler = stopAlerts;
+  stopAlerts = undefined;
+  if (stopAlertScheduler) await closeStep("알림 작업", stopAlertScheduler);
   const discord = client;
   client = undefined;
   if (discord) await closeStep("디스코드 연결", () => discord.destroy());

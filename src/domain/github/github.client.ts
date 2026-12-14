@@ -1,5 +1,6 @@
 import { App } from "@octokit/app";
 import { config } from "../../global/config/index.js";
+import { toBigIntId } from "../../global/util/discordId.js";
 import type { AlertIssue } from "../alert/issues.js";
 
 /** 담당자가 있는 열린 이슈를 오래된 순으로 조회하고 대상 생성 시각을 지나면 중단한다. */
@@ -220,13 +221,13 @@ export async function verifyUserInstallations(code: string): Promise<{ user: Git
   const perPage = 100;
   for (let page = 1; ; page++) {
     const data = await getAsUser<{ installations: { id: number }[] }>(`/user/installations?per_page=${perPage}&page=${page}`);
-    for (const installation of data.installations) installationIds.add(BigInt(installation.id));
+    for (const installation of data.installations) installationIds.add(toBigIntId(String(installation.id)));
     if (data.installations.length < perPage) break;
   }
-  return { user: { id: BigInt(me.id), login: me.login }, installationIds };
+  return { user: { id: toBigIntId(String(me.id)), login: me.login }, installationIds };
 }
 
-export type InstallationOctokit =Awaited<ReturnType<App["getInstallationOctokit"]>>;
+export type InstallationOctokit = Awaited<ReturnType<App["getInstallationOctokit"]>>;
 
 function splitFullName(fullName: string): { owner: string; repo: string } {
   const match = /^([\w.-]+)\/([\w.-]+)$/.exec(fullName);

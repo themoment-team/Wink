@@ -4,6 +4,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   MessageFlags,
+  PermissionFlagsBits,
   StringSelectMenuBuilder,
   escapeMarkdown,
 } from "discord.js";
@@ -107,6 +108,10 @@ async function showTaskPage(
 
 registerHandler("task-delete", async (interaction, action, projectId, project) => {
   if (projectId === null || !project) return;
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+    await interaction.reply({ ...privateReply, content: "서버 관리 권한이 필요해요." });
+    return;
+  }
   if (action === "delete" && interaction.isButton()) {
     if (interaction.message.id !== project.panelMessageId.toString()) {
       await interaction.reply({ ...privateReply, content: "현재 패널에서 다시 눌러 주세요." });

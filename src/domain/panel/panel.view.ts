@@ -91,7 +91,8 @@ function panelComponents({ notion, repo }: PanelState, projectId: number): Actio
     ];
   }
   const keys: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
-  return [buttonRow([...keys, "alertSubscribe", "alertSettings"], projectId)];
+  if (repo !== null) keys.push("alertSubscribe", "alertSettings");
+  return [buttonRow(keys, projectId)];
 }
 
 export function buildPanelMessage(project: Project): PanelMessage {

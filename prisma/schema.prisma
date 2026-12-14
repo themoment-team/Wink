@@ -69,7 +69,6 @@ model Project {
 model AlertSubscription {
   projectId     Int      @map("project_id")
   discordUserId BigInt   @map("discord_user_id")
-  githubLogin   String?  @map("github_login")
   notificationIntervalDays Int @default(1) @map("notification_interval_days")
   reminderDays  Int      @default(7) @map("reminder_days")
   notifyEnabled Boolean  @default(true) @map("notify_enabled")

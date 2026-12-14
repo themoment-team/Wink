@@ -1,8 +1,9 @@
-import { ActionRowBuilder, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle, type Client } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle, type Client } from "discord.js";
 import { prisma } from "../../global/db/index.js";
 import { buildCustomId, registerHandler } from "../../global/interaction/index.js";
 import { toBigIntId, toStringId } from "../../global/util/discordId.js";
 import { isGithubConfigured, listOpenIssuesForAlerts } from "../github/github.client.js";
+import { githubAccountButton } from "../github/github.connect.js";
 import { isNotificationDue, overdueIssues } from "./issues.js";
 
 const ALERT_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -43,36 +44,36 @@ registerHandler("alert", async (interaction, action, _projectId, project) => {
         return;
       }
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-      const settings = await prisma.alertSubscription.upsert({
+      await prisma.alertSubscription.upsert({
         where: subscriptionKey,
         create: { projectId: project.id, discordUserId, reminderDays, notificationIntervalDays, notifyEnabled: enabled === "켜기" },
         update: { reminderDays, notificationIntervalDays, notifyEnabled: enabled === "켜기" },
       });
-      await interaction.editReply(`이 프로젝트에서 내 알림을 ${enabled === "켜기" ? "켰어요" : "껐어요"}. 이슈 생성 후 ${reminderDays}일 이상 열린 담당 이슈가 대상이며, 마지막 알림 후 ${notificationIntervalDays}일 간격으로 다시 알려요. 다음 검사부터 내 알림에만 적용돼요.${settings.githubLogin ? "" : " [알림 등록]에서 GitHub 아이디도 등록해 주세요."}`);
+      const link = await prisma.githubUserLink.findUnique({ where: { discordUserId } });
+      await interaction.editReply({
+        content: `이 프로젝트에서 내 알림을 ${enabled === "켜기" ? "켰어요" : "껐어요"}. 이슈 생성 후 ${reminderDays}일 이상 열린 담당 이슈가 대상이며, 마지막 알림 후 ${notificationIntervalDays}일 간격으로 다시 알려요. 다음 검사부터 내 알림에만 적용돼요.${link ? "" : " 알림을 받으려면 GitHub 계정을 연결해 주세요."}`,
+        components: link ? [] : [new ActionRowBuilder<ButtonBuilder>().addComponents(githubAccountButton(project.id))],
+      });
     }
     return;
   }
   if (action === "subscribe" && interaction.isButton()) {
-    await interaction.showModal(new ModalBuilder()
-      .setCustomId(buildCustomId("alert", "save", project.id))
-      .setTitle("이슈 알림 등록")
-      .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(
-        new TextInputBuilder().setCustomId("githubLogin").setLabel("GitHub 아이디 (예: octocat)")
-          .setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(39),
-      )));
-  } else if (action === "save" && interaction.isModalSubmit()) {
-    const githubLogin = interaction.fields.getTextInputValue("githubLogin").trim().toLowerCase();
-    if (!/^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/.test(githubLogin)) {
-      await interaction.reply({ content: "올바른 GitHub 아이디를 입력해 주세요. 프로필 주소나 @는 제외해 주세요.", flags: MessageFlags.Ephemeral });
-      return;
-    }
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await prisma.alertSubscription.upsert({
-      where: { projectId_discordUserId: { projectId: project.id, discordUserId } },
-      create: { projectId: project.id, discordUserId, githubLogin },
-      update: { githubLogin },
+      where: subscriptionKey,
+      create: { projectId: project.id, discordUserId },
+      update: {},
     });
-    await interaction.editReply({ content: `GitHub 아이디 ${githubLogin}을 등록했어요. 다시 등록하면 아이디가 변경돼요. 경과 일수와 알림 사용 여부는 [알림 설정]에서 관리해요.`, allowedMentions: { parse: [] } });
+    const link = await prisma.githubUserLink.findUnique({ where: { discordUserId } });
+    await interaction.editReply({
+      content: link
+        ? `연결된 GitHub 계정 ${link.githubLogin}으로 이 프로젝트의 알림을 등록했어요. 기존 알림 설정은 유지돼요. [알림 설정]에서 사용 여부와 간격을 변경할 수 있어요.`
+        : "이 프로젝트의 알림 등록을 저장했어요. 아래 버튼으로 GitHub 계정을 연결하면 다음 정기 검사부터 연결 계정을 사용해요.",
+      components: link ? [] : [new ActionRowBuilder<ButtonBuilder>().addComponents(githubAccountButton(project.id))],
+      allowedMentions: { parse: [] },
+    });
+  } else if (action === "save" && interaction.isModalSubmit()) {
+    await interaction.reply({ content: "GitHub 아이디 직접 입력이 계정 연결 방식으로 변경됐어요. 패널의 [알림 등록]을 다시 눌러 주세요.", flags: MessageFlags.Ephemeral });
   }
 });
 
@@ -81,15 +82,24 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
   let stopped = false;
   async function scan(): Promise<void> {
     const projects = await prisma.project.findMany({
-      where: { githubRepo: { not: null }, githubInstallationId: { not: null }, alertSubscriptions: { some: { githubLogin: { not: null }, notifyEnabled: true } } },
-      include: { alertSubscriptions: { where: { notifyEnabled: true, githubLogin: { not: null } } } },
+      where: { githubRepo: { not: null }, githubInstallationId: { not: null }, alertSubscriptions: { some: { notifyEnabled: true } } },
+      include: { alertSubscriptions: { where: { notifyEnabled: true } } },
     });
     for (const project of projects) {
       if (stopped) return;
       try {
         const now = new Date();
-        const subscriptions = project.alertSubscriptions.filter((s) => s.githubLogin &&
+        const dueSubscriptions = project.alertSubscriptions.filter((s) =>
           isNotificationDue(s.lastNotifiedAt, s.notificationIntervalDays, now));
+        if (!dueSubscriptions.length) continue;
+        const links = await prisma.githubUserLink.findMany({
+          where: { discordUserId: { in: dueSubscriptions.map((s) => s.discordUserId) } },
+        });
+        const linksByUser = new Map(links.map((link) => [link.discordUserId, link]));
+        const subscriptions = dueSubscriptions.flatMap((s) => {
+          const link = linksByUser.get(s.discordUserId);
+          return link ? [{ ...s, githubLogin: link.githubLogin, githubUserId: link.githubUserId }] : [];
+        });
         if (!subscriptions.length) continue;
         const issues = await listOpenIssuesForAlerts(project.githubInstallationId!, project.githubRepo!,
           subscriptions.map((s) => ({ githubLogin: s.githubLogin!, reminderDays: s.reminderDays })), now);
@@ -104,11 +114,12 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
           const currentSubscription = await prisma.alertSubscription.findUnique({
             where: { projectId_discordUserId: { projectId: project.id, discordUserId: subscription.discordUserId } },
           });
-          if (!currentSubscription?.notifyEnabled || !currentSubscription.githubLogin ||
+          if (!currentSubscription?.notifyEnabled ||
             !isNotificationDue(currentSubscription.lastNotifiedAt, currentSubscription.notificationIntervalDays, now)) continue;
+          const currentLink = await prisma.githubUserLink.findUnique({ where: { discordUserId: subscription.discordUserId } });
           // 조회 중 계정이나 경과 일수가 변경되면 다음 검사에서 새 조건으로 조회한다.
-          if (currentSubscription.githubLogin !== subscription.githubLogin || currentSubscription.reminderDays !== subscription.reminderDays) continue;
-          const overdue = overdueIssues(issues, currentSubscription.githubLogin, now, currentSubscription.reminderDays);
+          if (!currentLink || currentLink.githubUserId !== subscription.githubUserId || currentLink.githubLogin !== subscription.githubLogin || currentSubscription.reminderDays !== subscription.reminderDays) continue;
+          const overdue = overdueIssues(issues, currentLink.githubLogin, now, currentSubscription.reminderDays);
           if (!overdue.length) continue;
           try {
             const userId = toStringId(subscription.discordUserId);

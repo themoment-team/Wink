@@ -168,8 +168,7 @@ export class NotionClient {
     return {
       tasks: result.results.map((page) => ({
         id: page.id,
-        title: Object.values(page.properties).find((property) => property.type === "title")
-          ?.title?.map((part) => part.plain_text).join("") || "제목 없음",
+        title: pageTitle(page),
       })),
       cursor: result.next_cursor,
     };
@@ -393,7 +392,4 @@ type Block = {
   paragraph?: { rich_text: { plain_text: string }[] };
 };
 
-type TaskPage = {
-  id: string;
-  properties: Record<string, { type: string; title?: { plain_text: string }[] }>;
-};
+type TaskPage = Page;

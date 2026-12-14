@@ -59,8 +59,9 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
   const { session, key, step } = active;
 
   if ((step === "next" || step === "prev") && interaction.isButton()) {
-    if (step === "next" && session.nextCursor) session.cursors.push(session.nextCursor);
-    if (step === "prev" && session.cursors.length > 1) session.cursors.pop();
+    const cursors = [...session.cursors];
+    if (step === "next" && session.nextCursor) cursors.push(session.nextCursor);
+    if (step === "prev" && cursors.length > 1) cursors.pop();
     await interaction.deferUpdate();
     const context = await taskContext(project);
     if (!context || session.databaseId !== context.databaseId || session.dataSourceId !== context.dataSourceId) {
@@ -68,7 +69,8 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
       await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요.", components: [] });
       return;
     }
-    const page = await notion.tasks(context.token, context.dataSourceId, session.cursors.at(-1));
+    const page = await notion.tasks(context.token, context.dataSourceId, cursors.at(-1));
+    session.cursors = cursors;
     session.tasks = new Map(page.tasks.map((task) => [task.id, task]));
     session.nextCursor = page.cursor;
     session.expiresAt = Date.now() + 10 * 60_000;

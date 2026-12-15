@@ -696,7 +696,7 @@ async function handleAccountLink(interaction: RoutableInteraction, project: Proj
     new ButtonBuilder().setLabel("GitHub 로그인").setStyle(ButtonStyle.Link).setURL(buildUserAuthorizeUrl(state)),
   );
   await interaction.editReply({
-    content: "아래 버튼으로 GitHub에 로그인하면 계정이 연결돼요. 이후 만드는 이슈의 담당자로 지정돼요.\n-# 링크는 10분 동안 쓸 수 있어요.",
+    content: "아래 버튼으로 GitHub에 로그인하면 계정이 연결돼요. 이슈 담당자 지정과 등록한 알림에 사용하며, 모든 프로젝트에서 같은 계정을 사용해요.\n-# 링크는 10분 동안 쓸 수 있어요.",
     components: [row],
   });
 }
@@ -706,7 +706,7 @@ async function finishAccountLink(res: Response, code: string, discordUserId: str
   await saveUserLink(discordUserId, user);
   console.log(`[github] 계정 연결 (discord ${discordUserId}, github ${user.login})`);
   await flow.interaction
-    .editReply({ content: `✅ GitHub 계정 **${user.login}**을 연결했어요. 이제 [이슈 생성]을 누르면 담당자로 지정돼요.`, components: [] })
+    .editReply({ content: `✅ GitHub 계정 **${user.login}**을 연결했어요. 이슈 담당자 지정과 등록한 알림에 이 계정을 사용해요. 알림은 개인 설정에 따라 다음 정기 검사부터 적용돼요.`, components: [] })
     .catch(() => undefined);
   sendResultPage(res, { success: true, title: "GitHub 계정 연결 완료", message: "디스코드로 돌아가세요." });
 }

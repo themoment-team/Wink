@@ -19,12 +19,10 @@ import {
 // 각 기능 등록 (registerHandler / registerRoute 호출하는 파일을 여기서 import)
 // startServer() 전에 import 되어야 registerRoute가 동작한다.
 import "./domain/notion/index.js";
-// TODO(GitHub 담당): import "./domain/github/index.js";
-// TODO(노션 담당): import "./domain/notion/index.js";
 import "./domain/github/index.js";
-// TODO(태스크 담당): import "./domain/task/index.js";
+import "./domain/task/index.js";
 import "./domain/issue/index.js";
-// TODO(알림 담당): import "./domain/alert/index.js";
+import { startAlertScheduler } from "./domain/alert/index.js";
 // ─────────────────────────────────────────────
 
 const STATE_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
@@ -42,6 +40,7 @@ let server: Server | undefined;
 let client: Client | undefined;
 let cleanupTimer: NodeJS.Timeout | undefined;
 let stopping = false;
+let stopAlerts: (() => Promise<void>) | undefined;
 
 /** 종료 요청(Ctrl+C 등) 이후 시작 절차를 멈추기 위한 신호 */
 class StopRequested extends Error {}
@@ -77,6 +76,9 @@ async function closeAll(): Promise<void> {
     cleanupTimer = undefined;
   }
 
+  const stopAlertScheduler = stopAlerts;
+  stopAlerts = undefined;
+  if (stopAlertScheduler) await closeStep("알림 작업", stopAlertScheduler);
   const discord = client;
   client = undefined;
   if (discord) await closeStep("디스코드 연결", () => discord.destroy());
@@ -118,6 +120,7 @@ async function main(): Promise<void> {
   client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
   client.once(Events.ClientReady, (readyClient) => {
+    if (!stopping) stopAlerts = startAlertScheduler(readyClient);
     console.log(`[bot] ${readyClient.user.tag} 로그인 완료`);
     void (async () => {
       // 로고 이모지를 먼저 준비해야 /패널로 올린 패널 버튼에 로고가 빠지지 않는다

@@ -18,6 +18,7 @@ import { decrypt, encrypt } from "../../global/util/crypto.js";
 import { toBigIntId } from "../../global/util/discordId.js";
 import type { Project } from "../../generated/prisma/client.js";
 import { refreshPanel } from "../panel/index.js";
+import { notionFailureMessage } from "./notion.errors.js";
 import { NotionApiError, NotionClient, UnidentifiedTaskBoardError } from "./notion.client.js";
 import {
   getProjectNotionConnection,
@@ -29,7 +30,6 @@ import {
 const sessionLifetime = 10 * 60_000;
 const expired = "노션 연결 요청이 만료됐어요. 패널에서 다시 시작해 주세요.";
 const connectionChanged = "노션 연결 상태가 바뀌었어요. 패널에서 다시 시작해 주세요.";
-const retry = "노션 요청을 처리하지 못했어요. 다시 시도해 주세요.";
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
 const disconnectedBoard = { notionPageId: null, notionDatabaseId: null, notionDataSourceId: null };
 
@@ -48,14 +48,10 @@ function setupFailure(error: unknown, stage: string): string {
   }
   if (error instanceof NotionApiError) {
     console.warn(`[notion] ${stage}: Notion API ${error.status}${error.code ? ` (${error.code})` : ""}`);
-    if (error.status === 401) return "노션 인증이 만료됐어요. 패널에서 연결을 다시 시작해 주세요.";
-    if (error.status === 403 || error.status === 404) return "Wink가 노션 페이지나 데이터베이스를 열 수 없어요. Notion에서 접근 권한을 확인해 주세요.";
-    if (error.status === 429) return "노션 요청이 많아요. 잠시 후 다시 시도해 주세요.";
-    if (error.code === "invalid_request_url" || error.code === "missing_version") return "Wink의 노션 API 설정을 확인해 주세요.";
   } else {
     console.warn(`[notion] ${stage}: ${error instanceof Error ? error.name : "unknown error"}`);
   }
-  return retry;
+  return notionFailureMessage(error);
 }
 
 interface SetupSession {

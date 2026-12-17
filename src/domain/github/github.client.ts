@@ -1,5 +1,42 @@
 import { App } from "@octokit/app";
 import { config } from "../../global/config/index.js";
+import { toBigIntId } from "../../global/util/discordId.js";
+import { calendarDay, type AlertIssue } from "../alert/issues.js";
+
+/** 담당자가 있는 열린 이슈를 오래된 순으로 조회하고 대상 생성 시각을 지나면 중단한다. */
+export async function listOpenIssuesForAlerts(
+  installationId: bigint,
+  fullName: string,
+  targets: { githubLogin: string; reminderDays: number }[],
+  now: Date,
+): Promise<AlertIssue[]> {
+  if (!targets.length) return [];
+  const cutoffs = new Map<string, number>();
+  for (const target of targets) {
+    const login = target.githubLogin.toLowerCase();
+    const cutoff = calendarDay(now) - target.reminderDays;
+    cutoffs.set(login, Math.max(cutoffs.get(login) ?? -Infinity, cutoff));
+  }
+  const latestCutoff = Math.max(...cutoffs.values());
+  const { owner, repo } = splitFullName(fullName);
+  const octokit = await getInstallationOctokit(installationId);
+  const issues = new Map<number, AlertIssue>();
+  for (let page = 1; ; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+      owner, repo, state: "open", assignee: "*", sort: "created", direction: "asc", per_page: 100, page,
+    });
+    for (const issue of data) {
+      const createdAt = calendarDay(new Date(issue.created_at));
+      // 생성일 오름차순이므로 이후 페이지에도 대상이 없다.
+      if (createdAt > latestCutoff) return [...issues.values()];
+      if (issue.pull_request) continue;
+      if (!(issue.assignees ?? []).some((user) => createdAt <= (cutoffs.get(user.login.toLowerCase()) ?? -Infinity))) continue;
+      issues.set(issue.number, { number: issue.number, createdAt: issue.created_at, assignees: (issue.assignees ?? []).map((user) => user.login) });
+    }
+    if (data.length < 100) break;
+  }
+  return [...issues.values()];
+}
 
 /**
  * GitHub App 클라이언트
@@ -184,13 +221,13 @@ export async function verifyUserInstallations(code: string): Promise<{ user: Git
   const perPage = 100;
   for (let page = 1; ; page++) {
     const data = await getAsUser<{ installations: { id: number }[] }>(`/user/installations?per_page=${perPage}&page=${page}`);
-    for (const installation of data.installations) installationIds.add(BigInt(installation.id));
+    for (const installation of data.installations) installationIds.add(toBigIntId(String(installation.id)));
     if (data.installations.length < perPage) break;
   }
-  return { user: { id: BigInt(me.id), login: me.login }, installationIds };
+  return { user: { id: toBigIntId(String(me.id)), login: me.login }, installationIds };
 }
 
-export type InstallationOctokit =Awaited<ReturnType<App["getInstallationOctokit"]>>;
+export type InstallationOctokit = Awaited<ReturnType<App["getInstallationOctokit"]>>;
 
 function splitFullName(fullName: string): { owner: string; repo: string } {
   const match = /^([\w.-]+)\/([\w.-]+)$/.exec(fullName);

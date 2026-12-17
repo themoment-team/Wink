@@ -27,6 +27,12 @@ export class NotionApiError extends Error {
 
 export class UnidentifiedTaskBoardError extends Error {}
 
+export class MissingTaskTitlePropertyError extends Error {
+  constructor() {
+    super("테스크 보드에서 제목 속성을 찾을 수 없습니다.");
+  }
+}
+
 // SDK 기본 버전과 별개로, 보드 뷰 API가 지원되는 버전을 고정한다.
 const notionApiVersion = "2026-03-11";
 const templateTitle = "테스크";
@@ -143,6 +149,57 @@ export class NotionClient {
         : []),
       cursor: result.next_cursor,
     };
+  }
+
+  async taskDataSourceId(token: string, databaseId: string): Promise<string> {
+    const database = await this.request<Template>(`/databases/${databaseId}`, `Bearer ${token}`);
+    const [dataSource] = database.data_sources;
+    if (database.data_sources.length !== 1 || !dataSource) {
+      throw new Error("테스크 보드의 데이터 소스를 하나로 확인할 수 없습니다.");
+    }
+    return dataSource.id;
+  }
+
+  async tasks(token: string, dataSourceId: string, cursor?: string) {
+    const result = await this.request<{ results: TaskPage[]; next_cursor: string | null }>(
+      `/data_sources/${dataSourceId}/query`, `Bearer ${token}`,
+      { page_size: 25, ...(cursor ? { start_cursor: cursor } : {}) },
+    );
+    return {
+      tasks: result.results.map((page) => ({
+        id: page.id,
+        title: pageTitle(page),
+      })),
+      cursor: result.next_cursor,
+    };
+  }
+
+  async createTask(token: string, dataSourceId: string, title: string): Promise<void> {
+    const titleProperty = await this.taskTitleProperty(token, dataSourceId);
+    await this.request("/pages", `Bearer ${token}`, {
+      parent: { type: "data_source_id", data_source_id: dataSourceId },
+      properties: { [titleProperty]: { title: [text(title)] } },
+    });
+  }
+
+  async updateTask(token: string, dataSourceId: string, pageId: string, title: string): Promise<void> {
+    const titleProperty = await this.taskTitleProperty(token, dataSourceId);
+    await this.request(`/pages/${pageId}`, `Bearer ${token}`, {
+      properties: { [titleProperty]: { title: [text(title)] } },
+    }, "PATCH");
+  }
+
+  private async taskTitleProperty(token: string, dataSourceId: string): Promise<string> {
+    const source = await this.request<Pick<DataSourceObjectResponse, "properties">>(
+      `/data_sources/${dataSourceId}`, `Bearer ${token}`,
+    );
+    const titleProperty = Object.entries(source.properties).find(([, property]) => property.type === "title");
+    if (!titleProperty) throw new MissingTaskTitlePropertyError();
+    return titleProperty[0];
+  }
+
+  async deleteTask(token: string, pageId: string): Promise<void> {
+    await this.request(`/pages/${pageId}`, `Bearer ${token}`, { in_trash: true }, "PATCH");
   }
 
   async createTemplate(token: string, pageId: string, projectKey: string, allowNewBoard = false) {
@@ -334,3 +391,5 @@ type Block = {
   child_database?: { title: string };
   paragraph?: { rich_text: { plain_text: string }[] };
 };
+
+type TaskPage = Page;

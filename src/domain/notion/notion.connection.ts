@@ -5,15 +5,31 @@ type WorkspaceCredentials = Pick<PanelNotionConnection, "workspaceId" | "workspa
 
 export type WorkspaceConnection = WorkspaceCredentials & { scope: "panel" | "guild" };
 
+export async function getProjectNotionState(projectId: number) {
+  // 보드와 관계 행을 읽는 쿼리가 같은 DB 스냅샷을 사용하도록 묶는다.
+  const [project] = await prisma.$transaction([prisma.project.findUnique({
+    where: { id: projectId },
+    select: {
+      notionDatabaseId: true,
+      notionDataSourceId: true,
+      notionConnection: true,
+      guild: { select: { notionConnection: true } },
+    },
+  })]);
+  if (!project) return null;
+
+  const { notionDatabaseId, notionDataSourceId, notionConnection, guild } = project;
+  const legacy = notionDatabaseId !== null ? guild.notionConnection : null;
+  let connection: WorkspaceConnection | null = null;
+  if (notionConnection) connection = { ...notionConnection, scope: "panel" };
+  else if (legacy) connection = { ...legacy, scope: "guild" };
+
+  return { notionDatabaseId, notionDataSourceId, connection };
+}
+
 /** 보드가 있는 기존 패널은 패널 인증이 없을 때 서버 인증을 사용한다. */
 export async function getProjectNotionConnection(projectId: number): Promise<WorkspaceConnection | null> {
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
-    select: { notionDatabaseId: true, notionConnection: true, guild: { select: { notionConnection: true } } },
-  });
-  if (project?.notionConnection) return { ...project.notionConnection, scope: "panel" };
-  const legacy = project && project.notionDatabaseId !== null ? project.guild.notionConnection : null;
-  return legacy ? { ...legacy, scope: "guild" } : null;
+  return (await getProjectNotionState(projectId))?.connection ?? null;
 }
 
 export function projectNotionSnapshot(connection: WorkspaceConnection | null): Pick<Prisma.ProjectWhereInput, "notionConnection" | "guild" | "OR"> {

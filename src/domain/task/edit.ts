@@ -9,6 +9,7 @@ import {
 import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
+import { notionUrl } from "../panel/index.js";
 import { taskContext } from "./task.context.js";
 import { safeTaskTitle } from "./task.format.js";
 import { createTaskSession, endTaskSession, showTaskPage, taskSessionFromAction } from "./task.session.js";
@@ -121,7 +122,7 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     }
     const { teamsSaved } = await notion.updateTask(context.token, context.dataSourceId, selected.id, title, teams);
     endTaskSession(session);
-    const lines = [`**${safeTaskTitle(title)}** 태스크를 수정했어요.`];
+    const lines = [`**${safeTaskTitle(title)}** 태스크를 수정했어요.`, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
     if (teams) lines.push(teamsSaved ? teamSummary(teams) : teamsNotSavedMessage);
     await interaction.editReply({ content: lines.join("\n") });
   }

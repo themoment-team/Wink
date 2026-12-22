@@ -43,7 +43,8 @@ interface PanelState {
   repo: string | null;
 }
 
-function notionUrl(databaseId: string): string {
+/** 태스크 보드(노션 데이터베이스) 주소 */
+export function notionUrl(databaseId: string): string {
   return `https://www.notion.so/${databaseId.replaceAll("-", "")}`;
 }
 

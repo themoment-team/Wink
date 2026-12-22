@@ -8,6 +8,7 @@ import {
 import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
+import { notionUrl } from "../panel/index.js";
 import { taskContext } from "./task.context.js";
 import { safeTaskTitle } from "./task.format.js";
 import { selectedTeamNames, teamLabel, teamSummary, teamsNotSavedMessage } from "./task.teams.js";
@@ -48,7 +49,7 @@ registerTaskHandler("task-create", async (interaction, action, projectId, projec
     return;
   }
   const { teamsSaved } = await notion.createTask(context.token, context.dataSourceId, title, selectedTeams);
-  const lines = [`**${safeTaskTitle(title)}** 태스크를 만들었어요.`];
+  const lines = [`**${safeTaskTitle(title)}** 태스크를 만들었어요.`, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
   if (teamsSaved) lines.push(teamSummary(selectedTeams));
   else if (selectedTeams.length) {
     console.warn(`[task] 보드에 전공 속성이 없어 제목만 저장했습니다 (projectId=${projectId})`);

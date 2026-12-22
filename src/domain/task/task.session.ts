@@ -7,6 +7,7 @@ import {
   type MessageComponentInteraction,
 } from "discord.js";
 import { buildCustomId } from "../../global/interaction/index.js";
+import type { Task } from "../notion/notion.client.js";
 
 export interface TaskSession {
   id: string;
@@ -14,12 +15,12 @@ export interface TaskSession {
   userId: string;
   databaseId: string | null;
   dataSourceId: string | null;
-  tasks: Map<string, { id: string; title: string }>;
+  tasks: Map<string, Task>;
   cursors: (string | undefined)[];
   nextCursor: string | null;
   pageVersion: number;
   selectionVersion: number;
-  selected?: { id: string; title: string };
+  selected?: Task;
   expiresAt: number;
 }
 
@@ -43,7 +44,7 @@ export function createTaskSession(
   userId: string,
   databaseId: string | null,
   dataSourceId: string | null,
-  tasks: { id: string; title: string }[],
+  tasks: Task[],
   nextCursor: string | null,
 ): TaskSession {
   const key = sessionKey(projectId, userId);

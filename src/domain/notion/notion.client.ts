@@ -16,13 +16,20 @@ type Tokens = {
 type Page = {
   id: string;
   parent?: { type: string; page_id?: string };
-  properties: Record<string, { type: string; title?: { plain_text: string }[] }>;
+  properties: Record<string, { type: string; title?: { plain_text: string }[]; multi_select?: { name: string }[] }>;
 };
 
 export class NotionApiError extends Error {
   constructor(readonly status: number, readonly code?: APIErrorCode | "missing_version") {
     super(`Notion API 요청 실패 (${status})`);
   }
+}
+
+export interface Task {
+  id: string;
+  title: string;
+  /** 보드에 다중 선택 형식의 "필요 전공" 속성이 없으면 null */
+  teams: string[] | null;
 }
 
 export class UnidentifiedTaskBoardError extends Error {}
@@ -59,11 +66,13 @@ const decisionGuide = [
   "논의를 마치고 깃허브에 세부 사항을 포함하여 이슈가 만들어진 테스크입니다.",
   "깃허브 리포지토리가 존재하지 않아(ex. DG 디자인) 이슈 없이 진행중인 테스크입니다.",
 ];
+const teamProperty = "필요 전공";
 const teamOptions = [
   { name: "디자인", color: "purple" },
   { name: "백엔드", color: "red" },
   { name: "프론트엔드", color: "blue" },
 ];
+export const teamNames = teamOptions.map(({ name }) => name);
 
 function text(content: string, annotations?: { bold?: boolean; color?: string }) {
   return { type: "text", text: { content }, ...(annotations ? { annotations } : {}) };
@@ -166,34 +175,50 @@ export class NotionClient {
       { page_size: 25, ...(cursor ? { start_cursor: cursor } : {}) },
     );
     return {
-      tasks: result.results.map((page) => ({
+      tasks: result.results.map((page): Task => ({
         id: page.id,
         title: pageTitle(page),
+        teams: page.properties[teamProperty]?.multi_select?.map(({ name }) => name) ?? null,
       })),
       cursor: result.next_cursor,
     };
   }
 
-  async createTask(token: string, dataSourceId: string, title: string): Promise<void> {
-    const titleProperty = await this.taskTitleProperty(token, dataSourceId);
+  /** 보드에 다중 선택 형식의 "필요 전공" 속성이 없으면 제목만 저장하고 teamsSaved: false를 반환한다. */
+  async createTask(token: string, dataSourceId: string, title: string, teams: readonly string[]) {
+    const properties = await this.taskProperties(token, dataSourceId);
+    const titleProperty = this.taskTitleProperty(properties);
+    const teamsSaved = teams.length > 0 && properties[teamProperty]?.type === "multi_select";
     await this.request("/pages", `Bearer ${token}`, {
       parent: { type: "data_source_id", data_source_id: dataSourceId },
-      properties: { [titleProperty]: { title: [text(title)] } },
+      properties: {
+        [titleProperty]: { title: [text(title)] },
+        ...(teamsSaved ? { [teamProperty]: { multi_select: teams.map((name) => ({ name })) } } : {}),
+      },
     });
+    return { teamsSaved };
   }
 
-  async updateTask(token: string, dataSourceId: string, pageId: string, title: string): Promise<void> {
-    const titleProperty = await this.taskTitleProperty(token, dataSourceId);
+  /** teams를 넘기면 필요 전공 전체를 그 값으로 바꾸고, 넘기지 않으면 그대로 둔다. */
+  async updateTask(token: string, dataSourceId: string, pageId: string, title: string, teams?: readonly string[]): Promise<void> {
+    const titleProperty = this.taskTitleProperty(await this.taskProperties(token, dataSourceId));
     await this.request(`/pages/${pageId}`, `Bearer ${token}`, {
-      properties: { [titleProperty]: { title: [text(title)] } },
+      properties: {
+        [titleProperty]: { title: [text(title)] },
+        ...(teams ? { [teamProperty]: { multi_select: teams.map((name) => ({ name })) } } : {}),
+      },
     }, "PATCH");
   }
 
-  private async taskTitleProperty(token: string, dataSourceId: string): Promise<string> {
+  private async taskProperties(token: string, dataSourceId: string) {
     const source = await this.request<Pick<DataSourceObjectResponse, "properties">>(
       `/data_sources/${dataSourceId}`, `Bearer ${token}`,
     );
-    const titleProperty = Object.entries(source.properties).find(([, property]) => property.type === "title");
+    return source.properties;
+  }
+
+  private taskTitleProperty(properties: DataSourceObjectResponse["properties"]): string {
+    const titleProperty = Object.entries(properties).find(([, property]) => property.type === "title");
     if (!titleProperty) throw new MissingTaskTitlePropertyError();
     return titleProperty[0];
   }
@@ -251,7 +276,7 @@ export class NotionClient {
           "프론트 담당자": { people: {} },
           "백 담당자": { people: {} },
           "선택": decisionProperty,
-          "필요 전공": { multi_select: { options: teamOptions } },
+          [teamProperty]: { multi_select: { options: teamOptions } },
         },
       },
     });
@@ -309,7 +334,7 @@ export class NotionClient {
       `/data_sources/${dataSourceId}`, auth,
     );
     const decision = source.properties["선택"];
-    const teamId = source.properties["필요 전공"]?.id;
+    const teamId = source.properties[teamProperty]?.id;
     if (!decision || !teamId || (decision.type !== "status" && decision.type !== "select")) {
       throw new Error("Notion 보드의 테스크 속성을 확인할 수 없습니다.");
     }

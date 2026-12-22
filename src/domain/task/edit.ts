@@ -1,5 +1,5 @@
 import {
-  ActionRowBuilder,
+  LabelBuilder,
   ModalBuilder,
   MessageFlags,
   PermissionFlagsBits,
@@ -9,9 +9,11 @@ import {
 import { buildCustomId } from "../../global/interaction/index.js";
 import { NotionClient } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
+import { notionUrl } from "../panel/index.js";
 import { taskContext } from "./task.context.js";
 import { safeTaskTitle } from "./task.format.js";
 import { createTaskSession, endTaskSession, showTaskPage, taskSessionFromAction } from "./task.session.js";
+import { changedTeams, selectedTeamNames, teamLabel, teamSummary, teamsNotSavedMessage } from "./task.teams.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
@@ -91,13 +93,14 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     }
     session.selected = selected;
     session.selectionVersion += 1;
-    const title = new TextInputBuilder().setCustomId("title").setLabel("태스크 이름")
+    const title = new TextInputBuilder().setCustomId("title")
       .setStyle(TextInputStyle.Short).setMinLength(1).setMaxLength(200).setRequired(true)
       .setValue(selected.title.slice(0, 200));
     const modal = new ModalBuilder().setCustomId(buildCustomId(
       "task-edit", `submit-${session.id}-${session.pageVersion}-${session.selectionVersion}`, projectId,
     ))
-      .setTitle("태스크 수정").addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(title));
+      .setTitle("태스크 수정").addLabelComponents(new LabelBuilder().setLabel("태스크 이름").setTextInputComponent(title));
+    if (selected.teams) modal.addLabelComponents(teamLabel(selected.teams));
     await interaction.showModal(modal);
     return;
   }
@@ -109,6 +112,7 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
       await interaction.reply({ ...privateReply, content: "수정 요청이 올바르지 않아요. 다시 시작해 주세요." });
       return;
     }
+    const teams = selected.teams ? changedTeams(selected.teams, selectedTeamNames(interaction)) : undefined;
     await interaction.deferReply(privateReply);
     const context = await taskContext(project);
     if (!context || session.databaseId !== context.databaseId || session.dataSourceId !== context.dataSourceId) {
@@ -116,8 +120,10 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
       await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요." });
       return;
     }
-    await notion.updateTask(context.token, context.dataSourceId, selected.id, title);
+    const { teamsSaved } = await notion.updateTask(context.token, context.dataSourceId, selected.id, title, teams);
     endTaskSession(session);
-    await interaction.editReply({ content: `태스크 이름을 **${safeTaskTitle(title)}**(으)로 바꿨어요.` });
+    const lines = [`**${safeTaskTitle(title)}** 태스크를 수정했어요.`, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
+    if (teams) lines.push(teamsSaved ? teamSummary(teams) : teamsNotSavedMessage);
+    await interaction.editReply({ content: lines.join("\n") });
   }
 });

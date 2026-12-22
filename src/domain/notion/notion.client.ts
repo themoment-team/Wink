@@ -66,7 +66,7 @@ const decisionGuide = [
   "논의를 마치고 깃허브에 세부 사항을 포함하여 이슈가 만들어진 테스크입니다.",
   "깃허브 리포지토리가 존재하지 않아(ex. DG 디자인) 이슈 없이 진행중인 테스크입니다.",
 ];
-const teamProperty = "필요 전공";
+export const teamProperty = "필요 전공";
 const teamOptions = [
   { name: "디자인", color: "purple" },
   { name: "백엔드", color: "red" },
@@ -199,15 +199,21 @@ export class NotionClient {
     return { teamsSaved };
   }
 
-  /** teams를 넘기면 필요 전공 전체를 그 값으로 바꾸고, 넘기지 않으면 그대로 둔다. */
-  async updateTask(token: string, dataSourceId: string, pageId: string, title: string, teams?: readonly string[]): Promise<void> {
-    const titleProperty = this.taskTitleProperty(await this.taskProperties(token, dataSourceId));
+  /**
+   * teams를 넘기면 필요 전공 전체를 그 값으로 바꾸고, 넘기지 않으면 그대로 둔다.
+   * 그 사이 보드에서 속성이 사라졌거나 형식이 바뀌었으면 제목만 저장하고 teamsSaved: false를 반환한다.
+   */
+  async updateTask(token: string, dataSourceId: string, pageId: string, title: string, teams?: readonly string[]) {
+    const properties = await this.taskProperties(token, dataSourceId);
+    const titleProperty = this.taskTitleProperty(properties);
+    const teamsSaved = teams !== undefined && properties[teamProperty]?.type === "multi_select";
     await this.request(`/pages/${pageId}`, `Bearer ${token}`, {
       properties: {
         [titleProperty]: { title: [text(title)] },
-        ...(teams ? { [teamProperty]: { multi_select: teams.map((name) => ({ name })) } } : {}),
+        ...(teamsSaved ? { [teamProperty]: { multi_select: teams.map((name) => ({ name })) } } : {}),
       },
     }, "PATCH");
+    return { teamsSaved };
   }
 
   private async taskProperties(token: string, dataSourceId: string) {

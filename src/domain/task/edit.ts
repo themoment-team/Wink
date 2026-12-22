@@ -12,7 +12,7 @@ import { registerTaskHandler } from "../notion/notion.errors.js";
 import { taskContext } from "./task.context.js";
 import { safeTaskTitle } from "./task.format.js";
 import { createTaskSession, endTaskSession, showTaskPage, taskSessionFromAction } from "./task.session.js";
-import { changedTeams, selectedTeamNames, teamLabel } from "./task.teams.js";
+import { changedTeams, selectedTeamNames, teamLabel, teamSummary, teamsNotSavedMessage } from "./task.teams.js";
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
@@ -119,10 +119,10 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
       await interaction.editReply({ content: "태스크 보드가 바뀌었거나 노션 연결을 확인할 수 없어요. 새 패널에서 다시 시작해 주세요." });
       return;
     }
-    await notion.updateTask(context.token, context.dataSourceId, selected.id, title, teams);
+    const { teamsSaved } = await notion.updateTask(context.token, context.dataSourceId, selected.id, title, teams);
     endTaskSession(session);
     const lines = [`**${safeTaskTitle(title)}** 태스크를 수정했어요.`];
-    if (teams) lines.push(`-# 필요 전공: ${teams.map(safeTaskTitle).join(", ") || "없음"}`);
+    if (teams) lines.push(teamsSaved ? teamSummary(teams) : teamsNotSavedMessage);
     await interaction.editReply({ content: lines.join("\n") });
   }
 });

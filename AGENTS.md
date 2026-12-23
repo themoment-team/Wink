@@ -11,6 +11,7 @@ TypeScript(ESM), discord.js, Express, Prisma(SQLite)를 사용합니다.
 
 ```bash
 npm install
+cp -n .env.example .env  # 값 채우기 (-n: 기존 .env는 덮어쓰지 않음)
 npx prisma migrate dev   # DB 생성 + Prisma Client 생성
 npm run dev
 npm run build            # 타입 검사 겸 빌드
@@ -30,7 +31,7 @@ npm run build            # 타입 검사 겸 빌드
 - 디스코드·GitHub ID를 `Number()`로 바꾸지 않습니다. 디스코드 ID는 `toBigIntId` / `toStringId`로 변환합니다. (예외: Octokit에 넘기는 설치 ID는 `github.client.ts`에서만 변환)
 - `new PrismaClient()`를 만들지 않고 `src/global/db`의 `prisma`를 사용합니다.
 - 환경변수는 `src/global/config`에서 읽고 검증합니다. 새로 추가하면 `.env.example`도 고칩니다.
-- `customId`는 `buildCustomId()`로 만듭니다. 형식은 `기능:동작:프로젝트ID`이며 100자를 넘을 수 없습니다.
+- 버튼·선택 메뉴·모달의 `customId`는 `buildCustomId()`로 만듭니다(모달 안 입력칸은 제외). 형식은 `기능:동작:프로젝트ID`이며 100자를 넘을 수 없습니다.
 - 인터랙션에는 3초 안에 응답해야 합니다. 외부 API를 부르기 전에 `deferReply()` / `deferUpdate()`를 호출합니다. 모달은 defer한 뒤 띄울 수 없으므로 느린 조회 없이 바로 띄웁니다.
 - 사용자에게 보이는 문구는 한국어 해요체로 씁니다.
 

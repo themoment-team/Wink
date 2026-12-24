@@ -17,3 +17,6 @@ dist/
 /secrets/
 /scripts/
 /backups/
+
+# AI 도구 개인 설정
+/.claude/settings.local.json

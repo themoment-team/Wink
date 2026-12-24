@@ -1,0 +1,33 @@
+# themoment-ai-harness-sync 설정
+# groups를 비워 두고 Wink에 맞는 항목만 켠다. 하네스에 프론트·백엔드용 항목이 추가돼도 따라오지 않는다.
+groups: []
+overrides:
+  # Claude Code
+  claude/skills/write-pr: true
+  claude/skills/resolve-reviews: true
+  claude/skills/systematic-debugging: true
+  claude/skills/planning: true
+  claude/skills/ponytail: true
+  claude/skills/ponytail-audit: true
+  # 훅은 jq가 있어야 동작한다. 없으면 막지 않고 통과한다.
+  claude/hooks/dispatcher: true # 훅 필수
+  claude/settings: true # 훅 필수
+  claude/hooks/secret-guard: true
+  claude/hooks/command-guard: true
+
+  # Codex
+  codex/skills/write-pr: true
+  codex/skills/resolve-reviews: true
+  codex/skills/systematic-debugging: true
+  codex/skills/planning: true
+  codex/skills/ponytail: true
+  codex/skills/ponytail-audit: true
+  codex/config: true # features.hooks = true 포함
+  codex/hooks/dispatcher: true # 훅 필수
+  codex/hooks-json: true # 훅 필수
+  codex/hooks/secret-guard: true
+  codex/hooks/command-guard: true
+
+base_branch: main
+language: ko
+pr_label: false

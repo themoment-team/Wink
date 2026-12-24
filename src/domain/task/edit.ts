@@ -19,8 +19,15 @@ const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
 
 const normalizeTitle = (value: string) => value.replace(/\s+/g, " ").trim();
-/** 수정 모달의 제목 입력창에 처음 넣는 값. 입력창 길이(200자)를 넘는 제목은 앞부분만 들어간다. */
-const initialTitleValue = (task: Task) => task.rawTitle.slice(0, 200);
+/**
+ * 수정 모달의 제목 입력창에 처음 넣는 값. 입력창 길이(200자)를 넘는 제목은 앞부분만 들어간다.
+ * 이모지 같은 서러게이트 쌍의 중간에서 끊기지 않게, 경계에 걸린 앞 절반은 뺀다.
+ */
+const initialTitleValue = (task: Task) => {
+  const head = task.rawTitle.slice(0, 200);
+  const last = head.charCodeAt(head.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? head.slice(0, -1) : head;
+};
 
 registerTaskHandler("task-edit", async (interaction, action, projectId, project) => {
   if (projectId === null || !project) return;
@@ -135,7 +142,7 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     }
     const { teamsSaved } = await notion.updateTask(context.token, context.dataSourceId, selected.id, title, teams);
     endTaskSession(session);
-    const lines = [`**${safeTaskTitle(title ?? selected.title)}** 태스크를 수정했어요.`, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
+    const lines = [title === undefined ? "태스크를 수정했어요. 제목은 그대로 두었어요." : `**${safeTaskTitle(title)}** 태스크를 수정했어요.`, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
     if (teams) lines.push(teamsSaved ? teamSummary(teams) : teamsNotSavedMessage);
     await interaction.editReply({ content: lines.join("\n") });
   }

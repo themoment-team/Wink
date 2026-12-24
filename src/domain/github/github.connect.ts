@@ -340,8 +340,9 @@ export const handleCallback: RequestHandler = async (req, res) => {
     return sendFail(res, "패널을 찾을 수 없어요. 패널을 다시 올려 주세요.");
   }
 
-  // 확인된 GitHub 계정을 디스코드 사용자와 연결해 둔다 (이슈 담당자 지정에 쓴다)
-  await saveUserLink(consumed.discordUserId, user);
+  // 연결된 계정이 없을 때만 저장한다. 이미 다른 계정을 연결했다면 모든 프로젝트의 담당자 지정과 알림에 쓰이므로
+  // 저장소를 연결하면서 안내 없이 바꾸지 않는다. 계정 변경은 [GitHub 계정 변경]으로 한다.
+  await saveUserLinkIfAbsent(consumed.discordUserId, user);
 
   const installation = await getInstallation(installationId);
   // 디스코드 선택 메뉴 value는 100자까지라, 넘는 저장소는 고를 수 없게 뺀다 (자르면 검증이 깨진다)
@@ -670,12 +671,48 @@ async function saveUserLink(discordUserId: string, user: GithubUser): Promise<vo
   });
 }
 
+async function saveUserLinkIfAbsent(discordUserId: string, user: GithubUser): Promise<void> {
+  const id = toBigIntId(discordUserId);
+  await prisma.githubUserLink.upsert({
+    where: { discordUserId: id },
+    create: { discordUserId: id, githubUserId: user.id, githubLogin: user.login },
+    update: {},
+  });
+}
+
 /** 다른 도메인(이슈 등)의 안내 메시지에 붙이는 [GitHub 계정 연결] 버튼 */
 export function githubAccountButton(projectId: number): ButtonBuilder {
   return new ButtonBuilder()
     .setCustomId(buildCustomId(GITHUB_FEATURE, "account", projectId))
     .setLabel("GitHub 계정 연결")
     .setStyle(ButtonStyle.Secondary);
+}
+
+/** 이미 계정을 연결한 사용자에게 붙이는 [GitHub 계정 변경] · [GitHub 연결 해제] 버튼 */
+export function githubAccountManageButtons(projectId: number): ButtonBuilder[] {
+  return [
+    new ButtonBuilder()
+      .setCustomId(buildCustomId(GITHUB_FEATURE, "account", projectId))
+      .setLabel("GitHub 계정 변경")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(buildCustomId(GITHUB_FEATURE, "unlink", projectId))
+      .setLabel("GitHub 연결 해제")
+      .setStyle(ButtonStyle.Danger),
+  ];
+}
+
+async function handleAccountUnlink(interaction: RoutableInteraction): Promise<void> {
+  if (!interaction.isButton()) return;
+  const discordUserId = toBigIntId(interaction.user.id);
+  const { count } = await prisma.githubUserLink.deleteMany({ where: { discordUserId } });
+  if (count > 0) console.log(`[github] 계정 연결 해제 (discord ${interaction.user.id})`);
+  await interaction.update({
+    content: count > 0
+      ? "GitHub 계정 연결을 해제했어요. 이슈 담당자 지정과 알림에서 이 계정을 더 이상 사용하지 않아요. 알림을 다시 받으려면 GitHub 계정을 연결해 주세요. 알림 설정과 마지막 알림 시각은 유지돼요."
+      : "연결된 GitHub 계정이 없어요.",
+    components: [],
+  });
 }
 
 async function handleAccountLink(interaction: RoutableInteraction, project: Project): Promise<void> {
@@ -724,4 +761,5 @@ export async function handleGithubInteraction(
   else if (action === "change") await handleChange(interaction, project);
   else if (action === "reinstall") await handleReinstall(interaction, project);
   else if (action === "account") await handleAccountLink(interaction, project);
+  else if (action === "unlink") await handleAccountUnlink(interaction);
 }

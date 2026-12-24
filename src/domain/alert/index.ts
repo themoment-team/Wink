@@ -7,6 +7,8 @@ import { githubAccountButton } from "../github/github.connect.js";
 import { isNotificationDue, overdueIssues } from "./issues.js";
 
 const ALERT_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** 시작 작업(패널 점검 등)이 끝날 시간을 주고 첫 검사를 한다. */
+const ALERT_STARTUP_SCAN_DELAY_MS = 30 * 1000;
 
 registerHandler("alert", async (interaction, action, _projectId, project) => {
   if (!project) return;
@@ -141,12 +143,17 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
       }
     }
   }
-  const timer = setInterval(() => {
+  function runScan(): void {
     if (running || stopped || !isGithubConfigured()) return;
     running = scan().catch((error: unknown) => {
       console.error("[alert] 주기 작업 실패", error instanceof Error ? error.message : "unknown");
     }).finally(() => { running = undefined; });
-  }, ALERT_SCAN_INTERVAL_MS);
+  }
+  // 타이머는 메모리에만 있어 재시작하면 24시간을 처음부터 다시 세므로, 시작 직후에도 한 번 검사한다.
+  // 이미 알린 사용자는 마지막 알림 시각과 재알림 간격으로 걸러져 중복 알림이 가지 않는다.
+  const startupTimer = setTimeout(runScan, ALERT_STARTUP_SCAN_DELAY_MS);
+  const timer = setInterval(runScan, ALERT_SCAN_INTERVAL_MS);
+  startupTimer.unref();
   timer.unref();
-  return async () => { stopped = true; clearInterval(timer); await running; };
+  return async () => { stopped = true; clearTimeout(startupTimer); clearInterval(timer); await running; };
 }

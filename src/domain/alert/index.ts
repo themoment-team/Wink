@@ -3,7 +3,7 @@ import { prisma } from "../../global/db/index.js";
 import { buildCustomId, registerHandler } from "../../global/interaction/index.js";
 import { toBigIntId, toStringId } from "../../global/util/discordId.js";
 import { isGithubConfigured, listOpenIssuesForAlerts } from "../github/github.client.js";
-import { githubAccountButton } from "../github/github.connect.js";
+import { githubAccountButton, githubAccountManageButtons } from "../github/github.connect.js";
 import { isNotificationDue, overdueIssues } from "./issues.js";
 
 const ALERT_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -67,9 +67,11 @@ registerHandler("alert", async (interaction, action, _projectId, project) => {
     const link = await prisma.githubUserLink.findUnique({ where: { discordUserId } });
     await interaction.editReply({
       content: link
-        ? `연결된 GitHub 계정 ${link.githubLogin}으로 이 프로젝트의 알림을 등록했어요. 기존 알림 설정은 유지돼요. [알림 설정]에서 사용 여부와 간격을 변경할 수 있어요.`
+        ? `연결된 GitHub 계정 ${link.githubLogin}으로 이 프로젝트의 알림을 등록했어요. 기존 알림 설정은 유지돼요. [알림 설정]에서 사용 여부와 간격을 변경할 수 있어요. 연결 계정은 모든 프로젝트에서 같이 쓰이며, 아래 버튼으로 변경하거나 해제할 수 있어요.`
         : "이 프로젝트의 알림 등록을 저장했어요. 아래 버튼으로 GitHub 계정을 연결하면 다음 정기 검사부터 연결 계정을 사용해요.",
-      components: link ? [] : [new ActionRowBuilder<ButtonBuilder>().addComponents(githubAccountButton(project.id))],
+      components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
+        ...(link ? githubAccountManageButtons(project.id) : [githubAccountButton(project.id)]),
+      )],
       allowedMentions: { parse: [] },
     });
   } else if (action === "save" && interaction.isModalSubmit()) {

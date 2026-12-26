@@ -127,6 +127,12 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     const submitted = normalizeTitle(interaction.fields.getTextInputValue("title"));
     // 입력창에 처음 넣은 값과 같으면 제목은 저장하지 않는다. 비교 전에 양쪽 모두 같은 공백 정리를 적용한다.
     const title = submitted === normalizeTitle(initialTitleValue(selected)) ? undefined : submitted;
+    // 제목이 있던 태스크를 공백만 넣어 제출하면 제목이 지워지므로 막는다 (제목이 원래 비어 있으면 title이 undefined)
+    if (title === "") {
+      endTaskSession(session);
+      await interaction.reply({ ...privateReply, content: "태스크 이름을 입력해 주세요. 패널에서 다시 시작해 주세요." });
+      return;
+    }
     const teams = selected.teams ? changedTeams(selected.teams, selectedTeamNames(interaction)) : undefined;
     if (title === undefined && teams === undefined) {
       endTaskSession(session);
@@ -142,7 +148,12 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     }
     const { teamsSaved } = await notion.updateTask(context.token, context.dataSourceId, selected.id, title, teams);
     endTaskSession(session);
-    const lines = [title === undefined ? "태스크를 수정했어요. 제목은 그대로 두었어요." : `**${safeTaskTitle(title)}** 태스크를 수정했어요.`, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
+    // 제목을 저장하지 않았는데 전공도 저장되지 않았다면(보드에서 속성이 사라진 경우) 아무것도 바뀌지 않은 것이다
+    const saved = title !== undefined || teamsSaved;
+    const summary = title !== undefined
+      ? `**${safeTaskTitle(title)}** 태스크를 수정했어요.`
+      : saved ? "태스크를 수정했어요. 제목은 그대로 두었어요." : "태스크를 수정하지 못했어요.";
+    const lines = [summary, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
     if (teams) lines.push(teamsSaved ? teamSummary(teams) : teamsNotSavedMessage);
     await interaction.editReply({ content: lines.join("\n") });
   }

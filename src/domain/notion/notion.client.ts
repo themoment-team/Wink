@@ -27,7 +27,10 @@ export class NotionApiError extends Error {
 
 export interface Task {
   id: string;
+  /** 목록에 보여 줄 제목. 노션 제목이 비어 있으면 "제목 없음" */
   title: string;
+  /** 노션에 저장된 제목(일반 텍스트). 비어 있으면 빈 문자열 */
+  rawTitle: string;
   /** 보드에 다중 선택 형식의 "필요 전공" 속성이 없으면 null */
   teams: string[] | null;
 }
@@ -97,9 +100,14 @@ function guideBlocks() {
   ];
 }
 
-function pageTitle(page: Page) {
+/** 노션 제목을 그대로 이은 일반 텍스트. 제목이 비어 있으면 빈 문자열 */
+function rawPageTitle(page: Page) {
   return Object.values(page.properties).find((property) => property.type === "title")
-    ?.title?.map((part) => part.plain_text).join("") || "제목 없음";
+    ?.title?.map((part) => part.plain_text).join("") ?? "";
+}
+
+function pageTitle(page: Page) {
+  return rawPageTitle(page) || "제목 없음";
 }
 
 export class NotionClient {
@@ -178,6 +186,7 @@ export class NotionClient {
       tasks: result.results.map((page): Task => ({
         id: page.id,
         title: pageTitle(page),
+        rawTitle: rawPageTitle(page),
         teams: page.properties[teamProperty]?.multi_select?.map(({ name }) => name) ?? null,
       })),
       cursor: result.next_cursor,
@@ -201,18 +210,20 @@ export class NotionClient {
 
   /**
    * teams를 넘기면 필요 전공 전체를 그 값으로 바꾸고, 넘기지 않으면 그대로 둔다.
-   * 그 사이 보드에서 속성이 사라졌거나 형식이 바뀌었으면 제목만 저장하고 teamsSaved: false를 반환한다.
+   * title을 넘기지 않으면 제목은 건드리지 않는다. 바꾸지 않은 제목을 다시 저장하면
+   * 200자 초과 제목이 잘리고 서식·멘션이 일반 텍스트로 바뀌기 때문이다.
+   * 그 사이 보드에서 속성이 사라졌거나 형식이 바뀌었으면 해당 속성은 저장하지 않고 teamsSaved: false를 반환한다.
    */
-  async updateTask(token: string, dataSourceId: string, pageId: string, title: string, teams?: readonly string[]) {
+  async updateTask(token: string, dataSourceId: string, pageId: string, title?: string, teams?: readonly string[]) {
     const properties = await this.taskProperties(token, dataSourceId);
-    const titleProperty = this.taskTitleProperty(properties);
     const teamsSaved = teams !== undefined && properties[teamProperty]?.type === "multi_select";
-    await this.request(`/pages/${pageId}`, `Bearer ${token}`, {
-      properties: {
-        [titleProperty]: { title: [text(title)] },
-        ...(teamsSaved ? { [teamProperty]: { multi_select: teams.map((name) => ({ name })) } } : {}),
-      },
-    }, "PATCH");
+    const changes = {
+      ...(title !== undefined ? { [this.taskTitleProperty(properties)]: { title: [text(title)] } } : {}),
+      ...(teamsSaved ? { [teamProperty]: { multi_select: teams.map((name) => ({ name })) } } : {}),
+    };
+    if (Object.keys(changes).length) {
+      await this.request(`/pages/${pageId}`, `Bearer ${token}`, { properties: changes }, "PATCH");
+    }
     return { teamsSaved };
   }
 

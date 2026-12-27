@@ -7,7 +7,7 @@ import {
   TextInputStyle,
 } from "discord.js";
 import { buildCustomId } from "../../global/interaction/index.js";
-import { NotionClient } from "../notion/notion.client.js";
+import { NotionClient, type Task } from "../notion/notion.client.js";
 import { registerTaskHandler } from "../notion/notion.errors.js";
 import { notionUrl } from "../panel/index.js";
 import { taskContext } from "./task.context.js";
@@ -17,6 +17,17 @@ import { changedTeams, selectedTeamNames, teamLabel, teamSummary, teamsNotSavedM
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 const privateReply = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] as [] } } as const;
+
+const normalizeTitle = (value: string) => value.replace(/\s+/g, " ").trim();
+/**
+ * 수정 모달의 제목 입력창에 처음 넣는 값. 입력창 길이(200자)를 넘는 제목은 앞부분만 들어간다.
+ * 이모지 같은 서러게이트 쌍의 중간에서 끊기지 않게, 경계에 걸린 앞 절반은 뺀다.
+ */
+const initialTitleValue = (task: Task) => {
+  const head = task.rawTitle.slice(0, 200);
+  const last = head.charCodeAt(head.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? head.slice(0, -1) : head;
+};
 
 registerTaskHandler("task-edit", async (interaction, action, projectId, project) => {
   if (projectId === null || !project) return;
@@ -93,9 +104,11 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     }
     session.selected = selected;
     session.selectionVersion += 1;
+    // 제목이 비어 있는 태스크는 "제목 없음"을 채워 넣지 않고 빈 입력창으로 보여, 그대로 두면 제목을 건드리지 않는다.
+    const initialTitle = initialTitleValue(selected);
     const title = new TextInputBuilder().setCustomId("title")
-      .setStyle(TextInputStyle.Short).setMinLength(1).setMaxLength(200).setRequired(true)
-      .setValue(selected.title.slice(0, 200));
+      .setStyle(TextInputStyle.Short).setMaxLength(200).setRequired(normalizeTitle(initialTitle) !== "");
+    if (normalizeTitle(initialTitle) !== "") title.setMinLength(1).setValue(initialTitle);
     const modal = new ModalBuilder().setCustomId(buildCustomId(
       "task-edit", `submit-${session.id}-${session.pageVersion}-${session.selectionVersion}`, projectId,
     ))
@@ -106,13 +119,26 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
   }
   if (step === "submit" && interaction.isModalSubmit()) {
     const selected = session.selected;
-    const title = interaction.fields.getTextInputValue("title").replace(/\s+/g, " ").trim();
-    if (!selected || !title) {
+    if (!selected) {
       endTaskSession(session);
       await interaction.reply({ ...privateReply, content: "수정 요청이 올바르지 않아요. 다시 시작해 주세요." });
       return;
     }
+    const submitted = normalizeTitle(interaction.fields.getTextInputValue("title"));
+    // 입력창에 처음 넣은 값과 같으면 제목은 저장하지 않는다. 비교 전에 양쪽 모두 같은 공백 정리를 적용한다.
+    const title = submitted === normalizeTitle(initialTitleValue(selected)) ? undefined : submitted;
+    // 제목이 있던 태스크를 공백만 넣어 제출하면 제목이 지워지므로 막는다 (제목이 원래 비어 있으면 title이 undefined)
+    if (title === "") {
+      endTaskSession(session);
+      await interaction.reply({ ...privateReply, content: "태스크 이름을 입력해 주세요. 패널에서 다시 시작해 주세요." });
+      return;
+    }
     const teams = selected.teams ? changedTeams(selected.teams, selectedTeamNames(interaction)) : undefined;
+    if (title === undefined && teams === undefined) {
+      endTaskSession(session);
+      await interaction.reply({ ...privateReply, content: "바뀐 내용이 없어서 그대로 두었어요." });
+      return;
+    }
     await interaction.deferReply(privateReply);
     const context = await taskContext(project);
     if (!context || session.databaseId !== context.databaseId || session.dataSourceId !== context.dataSourceId) {
@@ -122,7 +148,12 @@ registerTaskHandler("task-edit", async (interaction, action, projectId, project)
     }
     const { teamsSaved } = await notion.updateTask(context.token, context.dataSourceId, selected.id, title, teams);
     endTaskSession(session);
-    const lines = [`**${safeTaskTitle(title)}** 태스크를 수정했어요.`, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
+    // 제목을 저장하지 않았는데 전공도 저장되지 않았다면(보드에서 속성이 사라진 경우) 아무것도 바뀌지 않은 것이다
+    const saved = title !== undefined || teamsSaved;
+    const summary = title !== undefined
+      ? `**${safeTaskTitle(title)}** 태스크를 수정했어요.`
+      : saved ? "태스크를 수정했어요. 제목은 그대로 두었어요." : "태스크를 수정하지 못했어요.";
+    const lines = [summary, `[노션에서 열기](<${notionUrl(context.databaseId)}>)`];
     if (teams) lines.push(teamsSaved ? teamSummary(teams) : teamsNotSavedMessage);
     await interaction.editReply({ content: lines.join("\n") });
   }

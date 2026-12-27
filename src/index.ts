@@ -120,14 +120,15 @@ async function main(): Promise<void> {
   client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
   client.once(Events.ClientReady, (readyClient) => {
-    if (!stopping) stopAlerts = startAlertScheduler(readyClient);
     console.log(`[bot] ${readyClient.user.tag} 로그인 완료`);
-    void (async () => {
+    const startupTasks = (async () => {
       // 로고 이모지를 먼저 준비해야 /패널로 올린 패널 버튼에 로고가 빠지지 않는다
       await ensurePanelEmojis(readyClient);
       await registerPanelCommand(readyClient);
       await checkPanelsOnStartup(readyClient);
     })();
+    // 알림 첫 검사는 시작 작업이 끝난 뒤에 한다
+    if (!stopping) stopAlerts = startAlertScheduler(readyClient, startupTasks);
   });
 
   client.on(Events.GuildCreate, (guild) => {

@@ -77,7 +77,8 @@ registerHandler("alert", async (interaction, action, _projectId, project) => {
   }
 });
 
-export function startAlertScheduler(client: Client): () => Promise<void> {
+/** startupTasks가 끝난 직후 첫 검사를 하고, 이후 24시간마다 검사한다. */
+export function startAlertScheduler(client: Client, startupTasks: Promise<unknown> = Promise.resolve()): () => Promise<void> {
   let running: Promise<void> | undefined;
   let stopped = false;
   async function scan(): Promise<void> {
@@ -141,12 +142,17 @@ export function startAlertScheduler(client: Client): () => Promise<void> {
       }
     }
   }
-  const timer = setInterval(() => {
+  function runScan(): void {
     if (running || stopped || !isGithubConfigured()) return;
     running = scan().catch((error: unknown) => {
       console.error("[alert] 주기 작업 실패", error instanceof Error ? error.message : "unknown");
     }).finally(() => { running = undefined; });
-  }, ALERT_SCAN_INTERVAL_MS);
+  }
+  // 타이머는 메모리에만 있어 재시작하면 24시간을 처음부터 다시 세므로, 시작 작업(패널 점검 등)이 끝난 직후에도 한 번 검사한다.
+  // 알린 적 있는 사용자는 마지막 알림 시각과 재알림 간격으로 걸러진다.
+  // 아직 알린 적 없는 구독은 재시작할 때마다 이슈를 다시 조회하며, 알림 전송 뒤 시각 저장이 실패하면 중복 알림이 갈 수 있다.
+  void startupTasks.then(runScan);
+  const timer = setInterval(runScan, ALERT_SCAN_INTERVAL_MS);
   timer.unref();
   return async () => { stopped = true; clearInterval(timer); await running; };
 }

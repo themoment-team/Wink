@@ -168,11 +168,15 @@ export async function getInstallation(installationId: bigint): Promise<Installat
 // https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/about-the-setup-url
 // ─────────────────────────────────────────────
 
-/** GitHub 로그인(사용자 인증) 주소. 돌아오는 곳은 앱 설정의 첫 번째 Callback URL */
-export function buildUserAuthorizeUrl(state: string): string {
+/**
+ * GitHub 로그인(사용자 인증) 주소. 돌아오는 곳은 앱 설정의 첫 번째 Callback URL
+ * selectAccount를 켜면 이미 로그인돼 있어도 GitHub가 계정 선택 화면을 보여 준다 (계정 변경용).
+ */
+export function buildUserAuthorizeUrl(state: string, { selectAccount = false } = {}): string {
   const { GITHUB_CLIENT_ID } = config;
   if (!GITHUB_CLIENT_ID) throw new Error(".env에 GITHUB_CLIENT_ID와 GITHUB_CLIENT_SECRET을 설정해 주세요.");
   const params = new URLSearchParams({ client_id: GITHUB_CLIENT_ID, state });
+  if (selectAccount) params.set("prompt", "select_account");
   return `https://github.com/login/oauth/authorize?${params.toString()}`;
 }
 

@@ -233,7 +233,7 @@ export async function verifyUserInstallations(code: string): Promise<{ user: Git
 
 /**
  * 로그인한 사용자가 이 설치에서 **실제로 접근할 수 있는** 저장소 목록("owner/repo")을 반환한다.
- * 설치 권한(listRepos)이 아니라 사용자 권한으로 조회하므로, 그 설치에 포함돼 있어도
+ * 설치 권한이 아니라 사용자 권한으로 조회하므로, 그 설치에 포함돼 있어도
  * 사용자가 볼 수 없는 비공개 저장소는 빠진다. 토큰은 저장하지 않는다.
  */
 export async function listUserRepos(token: string, installationId: bigint): Promise<string[]> {
@@ -270,23 +270,8 @@ export async function getInstallationOctokit(installationId: bigint): Promise<In
   return octokit;
 }
 
-/**
- * 앱이 설치된 저장소의 full_name 목록("owner/repo")을 반환한다.
- * maxPages를 주면 그 페이지(100개씩)까지만 받는다. 저장소가 있는지 확인할 때는 주지 않는다.
- */
-export async function listRepos(installationId: bigint, { maxPages = Infinity }: { maxPages?: number } = {}): Promise<string[]> {
-  const octokit = await getInstallationOctokit(installationId);
-  const perPage = 100;
-  // 페이지를 넘기는 중에 저장소가 바뀌면 같은 저장소가 두 번 올 수 있어 Set으로 모은다
-  const repos = new Set<string>();
-  for (let page = 1; page <= maxPages; page++) {
-    const { data } = await octokit.request("GET /installation/repositories", { per_page: perPage, page });
-    for (const repo of data.repositories) repos.add(repo.full_name);
-    // total_count는 페이지를 넘기는 중에 바뀔 수 있으므로 마지막 페이지(100개 미만)로만 끝을 판단한다
-    if (data.repositories.length < perPage) break;
-  }
-  return [...repos];
-}
+// 저장소 목록은 설치 권한(GET /installation/repositories)이 아니라 사용자 권한(listUserRepos)으로만
+// 조회한다. 설치 권한으로 조회하면 로그인한 본인이 접근할 수 없는 저장소까지 노출되기 때문이다.
 
 /** GitHub 이슈 제목 최대 길이 */
 export const ISSUE_TITLE_MAX_LENGTH = 256;

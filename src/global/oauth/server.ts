@@ -66,6 +66,9 @@ export function sendResultPage(res: Response, { success, title, message }: Resul
   res
     .status(success ? 200 : 400)
     .type("html")
+    // 콜백 결과 페이지에는 본인 확인용 일회용 코드가 실릴 수 있고, URL에는 code·state가 들어온다.
+    // 프록시·브라우저가 캐시하지 못하게 막는다.
+    .set("Cache-Control", "no-store")
     .send(html);
 }
 

@@ -13,7 +13,7 @@ import {
   type MessageComponentInteraction,
   type ModalSubmitInteraction,
 } from "discord.js";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { RequestHandler, Response } from "express";
 import type { Project } from "../../generated/prisma/client.js";
 import { prisma } from "../../global/db/index.js";
@@ -45,7 +45,7 @@ import {
  *    → 로그인한 사용자가 접근할 수 있는 설치에 installation_id가 있는지 확인
  *      (Setup URL의 installation_id는 주소창에서 바꿀 수 있어서 그대로 믿지 않는다)
  *    → 이 설치에서 "로그인한 사용자가 실제로 접근할 수 있는" 저장소만 추린다(listUserRepos).
- *      설치 전체(listRepos)가 아니므로, 설치에 포함돼 있어도 본인이 못 보는 비공개 저장소는 뺀다.
+ *      설치 전체가 아니므로, 설치에 포함돼 있어도 본인이 못 보는 비공개 저장소는 뺀다.
  *    → 아직 아무것도 저장하지 않는다. 브라우저에만 일회용 확인 코드를 보여 주고,
  *      1)의 안내 메시지를 [확인 코드 입력] 버튼으로 바꾼다.
  *      (로그인 링크만 넘겨받은 다른 사람이 피해자 권한으로 연결을 가로채는 것을 막는 핵심 단계)
@@ -144,6 +144,12 @@ const pendingConfirms = new Map<string, PendingConfirm>();
 /** 디스코드 모달·브라우저에서 코드를 복사하기 쉽도록 짧은 대문자 hex 8자리 (32비트) */
 function newConfirmCode(): string {
   return randomBytes(4).toString("hex").toUpperCase();
+}
+/** 확인 코드 비교. 길이가 같을 때는 상수 시간으로 비교한다 */
+function confirmCodeMatches(entered: string, expected: string): boolean {
+  const a = Buffer.from(entered);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 const CONFIRM_TTL_MS = 10 * 60 * 1000;
 const CONFIRM_MAX_ATTEMPTS = 5;
@@ -388,13 +394,24 @@ export const handleCallback: RequestHandler = async (req, res) => {
   }
 
   // 이 설치에서 "로그인한 사용자가 실제로 접근할 수 있는" 저장소만 추린다 (설치 전체가 아님).
+  // 사용자 토큰 기반 API라 403·404·요청 한도가 날 수 있으므로 감싸고, 실패하면 흐름을 정리한다.
   // 디스코드 선택 메뉴 value는 100자까지라, 넘는 저장소는 고를 수 없게 뺀다 (자르면 검증이 깨진다)
-  const repos = (await listUserRepos(token, installationId)).filter((fullName) => fullName.length <= SELECT_VALUE_MAX);
+  let repos: string[];
+  try {
+    repos = (await listUserRepos(token, installationId)).filter((fullName) => fullName.length <= SELECT_VALUE_MAX);
+  } catch (error) {
+    console.error(`[github] 사용자 저장소 조회 실패 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
+    await interaction
+      .editReply({ content: "GitHub에서 접근 가능한 저장소를 불러오지 못했어요. 패널에서 다시 시작해 주세요.", components: [] })
+      .catch(() => undefined);
+    return sendFail(res, "GitHub 저장소를 불러오지 못했어요. 디스코드에서 다시 시작해 주세요.");
+  }
 
   // 로그인한 사람이 디스코드에서 흐름을 시작한 사람과 같은지 확인하기 전까지는 계정도 저장소도 저장하지 않는다.
   // 브라우저에만 일회용 코드를 보여 주고, 흐름을 시작한 사람이 디스코드에서 그 코드를 입력해야 저장한다.
   const confirmCode = newConfirmCode();
-  pendingConfirms.set(selectionKey(project.id, consumed.discordUserId), {
+  const confirmKey = selectionKey(project.id, consumed.discordUserId);
+  pendingConfirms.set(confirmKey, {
     kind: "install",
     code: confirmCode,
     attempts: 0,
@@ -404,15 +421,20 @@ export const handleCallback: RequestHandler = async (req, res) => {
     base: snapshotOf(project),
     expiresAt: Date.now() + CONFIRM_TTL_MS,
   });
-  await interaction
-    .editReply({
+
+  // 확인 코드 입력 버튼을 띄우지 못하면 코드가 유일한 진입로를 잃으므로, 코드 화면을 보여 주지 않고
+  // 대기 중인 코드도 바로 지운다 (메모리에 10분간 남지 않게).
+  try {
+    await interaction.editReply({
       content:
         "GitHub 로그인을 확인했어요. 브라우저 화면에 표시된 **확인 코드**를 아래 버튼으로 입력하면 연결돼요.\n-# 흐름을 시작한 본인만 입력할 수 있어요. 코드를 다른 사람에게 알려 주지 마세요.",
       components: [new ActionRowBuilder<ButtonBuilder>().addComponents(confirmButton(project.id))],
-    })
-    .catch((editError: unknown) => {
-      console.error(`[github] 디스코드 안내 메시지 수정 실패 (project ${project.id}):`, errorMessage(editError));
     });
+  } catch (editError) {
+    pendingConfirms.delete(confirmKey);
+    console.error(`[github] 확인 안내 메시지 수정 실패 (project ${project.id}): ${errorMessage(editError)}`);
+    return sendFail(res, "디스코드 안내 메시지를 열 수 없어요. 패널에서 [GitHub 연결]을 다시 눌러 주세요.");
+  }
 
   sendResultPage(res, {
     success: true,
@@ -576,8 +598,15 @@ function takePending(interaction: RoutableInteraction, project: Project): Pendin
 
 async function handleConfirm(interaction: RoutableInteraction, project: Project): Promise<void> {
   if (!interaction.isButton()) return;
-  if (!takePending(interaction, project)) {
+  const pending = takePending(interaction, project);
+  if (!pending) {
     await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
+    return;
+  }
+  // 저장소 연결은 흐름 도중 권한이 회수됐을 수도 있으므로 마지막 관문에서도 서버 관리 권한을 다시 확인한다
+  // (계정 연결은 권한이 필요 없다). 라우터는 권한을 검사하지 않으므로 핸들러가 직접 막아야 한다.
+  if (pending.kind === "install" && !canManage(interaction)) {
+    await interaction.reply({ content: NO_PERMISSION_MESSAGE, flags: MessageFlags.Ephemeral });
     return;
   }
   await interaction.showModal(
@@ -607,9 +636,15 @@ async function handleConfirmSubmit(interaction: RoutableInteraction, project: Pr
     await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
     return;
   }
+  // handleConfirm과 같은 이유로 저장 직전에 서버 관리 권한을 다시 확인한다 (계정 연결은 제외)
+  if (pending.kind === "install" && !canManage(interaction)) {
+    pendingConfirms.delete(key);
+    await interaction.update({ content: NO_PERMISSION_MESSAGE, components: [] });
+    return;
+  }
 
   const entered = interaction.fields.getTextInputValue(CONFIRM_INPUT).trim().replace(/\s+/g, "").toUpperCase();
-  if (entered !== pending.code) {
+  if (!confirmCodeMatches(entered, pending.code)) {
     pending.attempts += 1;
     if (pending.attempts >= CONFIRM_MAX_ATTEMPTS) {
       pendingConfirms.delete(key);
@@ -951,20 +986,25 @@ async function finishAccountLink(res: Response, code: string, discordUserId: str
   // 계정 연결도 로그인 링크만 넘겨받은 다른 사람이 가로챌 수 있으므로, 흐름을 시작한 사람이
   // 브라우저에 표시된 코드를 디스코드에서 입력해야만 저장한다 (저장소 연결과 같은 방식).
   const confirmCode = newConfirmCode();
-  pendingConfirms.set(selectionKey(flow.projectId, discordUserId), {
+  const confirmKey = selectionKey(flow.projectId, discordUserId);
+  pendingConfirms.set(confirmKey, {
     kind: "account",
     code: confirmCode,
     attempts: 0,
     user,
     expiresAt: Date.now() + CONFIRM_TTL_MS,
   });
-  await flow.interaction
-    .editReply({
+  try {
+    await flow.interaction.editReply({
       content:
         "GitHub 로그인을 확인했어요. 브라우저 화면에 표시된 **확인 코드**를 아래 버튼으로 입력하면 계정이 연결돼요.\n-# 흐름을 시작한 본인만 입력할 수 있어요. 코드를 다른 사람에게 알려 주지 마세요.",
       components: [new ActionRowBuilder<ButtonBuilder>().addComponents(confirmButton(flow.projectId))],
-    })
-    .catch(() => undefined);
+    });
+  } catch (editError) {
+    pendingConfirms.delete(confirmKey);
+    console.error(`[github] 계정 연결 확인 안내 실패 (project ${flow.projectId}): ${errorMessage(editError)}`);
+    return sendFail(res, "디스코드 안내 메시지를 열 수 없어요. [GitHub 계정 연결]을 다시 눌러 주세요.");
+  }
   sendResultPage(res, {
     success: true,
     title: "확인 코드",

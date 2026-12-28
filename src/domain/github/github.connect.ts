@@ -296,7 +296,8 @@ export const handleSetup: RequestHandler = async (req, res) => {
   // 앱 설정에서 저장소를 추가·제거한 뒤 'Redirect on update'로 돌아온 경우. 우리 흐름에서 시작한 게
   // 아니라 state가 없으므로, 아래 !consumed 검사의 "링크가 만료됐어요" 실패 화면으로 떨어지면 안 된다.
   // 저장은 하지 않고(설치 변경은 GitHub에서 이미 끝났다), 디스코드에서 다시 누르라고 안내만 한다.
-  if (setupAction === "update") {
+  // 이미 앱이 설치된 계정에서 [GitHub 연결]을 진행하면 유효한 state와 함께 update로 올 수 있다. 이때는 아래로 이어서 연결한다.
+  if (setupAction === "update" && !(consumed && flow)) {
     if (flow) {
       await flow.interaction
         .editReply({ content: "저장소 접근 설정을 바꿨어요. 디스코드에서 [GitHub 연결] 또는 [GitHub 설정]을 다시 눌러 주세요.", components: [] })

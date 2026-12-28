@@ -293,6 +293,24 @@ export const handleSetup: RequestHandler = async (req, res) => {
     return;
   }
 
+  // 앱 설정에서 저장소를 추가·제거한 뒤 'Redirect on update'로 돌아온 경우. 우리 흐름에서 시작한 게
+  // 아니라 state가 없으므로, 아래 !consumed 검사의 "링크가 만료됐어요" 실패 화면으로 떨어지면 안 된다.
+  // 저장은 하지 않고(설치 변경은 GitHub에서 이미 끝났다), 디스코드에서 다시 누르라고 안내만 한다.
+  // 이미 앱이 설치된 계정에서 [GitHub 연결]을 진행하면 유효한 state와 함께 update로 올 수 있다. 이때는 아래로 이어서 연결한다.
+  if (setupAction === "update" && !(consumed && flow)) {
+    if (flow) {
+      await flow.interaction
+        .editReply({ content: "저장소 접근 설정을 바꿨어요. 디스코드에서 [GitHub 연결] 또는 [GitHub 설정]을 다시 눌러 주세요.", components: [] })
+        .catch(() => undefined);
+    }
+    sendResultPage(res, {
+      success: true,
+      title: "저장소 설정을 반영했어요",
+      message: "디스코드로 돌아가 [GitHub 연결] 또는 [GitHub 설정]을 다시 눌러 주세요.",
+    });
+    return;
+  }
+
   if (!consumed) return sendFail(res, "링크가 만료됐어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
   // 봇이 재시작되어 안내 메시지를 잃어버린 경우
   if (!flow) return sendFail(res, "앱 설치는 끝났어요. 디스코드에서 [GitHub 연결]을 한 번 더 눌러 주세요.", "다시 시도해 주세요");
@@ -703,6 +721,15 @@ async function presentRepoStep(
     await interaction.editReply({ content: "GitHub 정보를 불러오지 못했어요. 패널에서 다시 시작해 주세요.", components: [] }).catch(() => undefined);
     return;
   }
+  // handleChange에서 걸렀더라도, 그 뒤 로그인·확인 코드까지 걸리는 동안(최대 수십 분) 설치가 정지될 수 있다.
+  if (installation.suspended) {
+    console.warn(`[github] 저장소 선택: 설치가 정지됨 (project ${project.id}, installation ${installationId})`);
+    await interaction.editReply({
+      content: `연결된 GitHub 앱 설치가 정지돼서 저장소를 불러올 수 없어요.\nGitHub에서 정지를 해제하거나, 아래 버튼을 눌러 다시 연결해 주세요.`,
+      components: [reinstallRow(project.id)],
+    }).catch(() => undefined);
+    return;
+  }
   const addRepoLink = `찾는 저장소가 없나요? [GitHub 앱 설정에서 저장소 추가](<${installation.settingsUrl}>)`;
   const head = changing
     ? `지금은 **${base.repo}** 저장소에 이슈를 만들고 있어요.`
@@ -788,6 +815,9 @@ async function startRepoLoginFlow(interaction: MessageComponentInteraction, proj
 /**
  * 설치가 지워졌거나(404) 정지된(403 + "suspended") 경우. 이 설치로는 더 이상 저장소를 볼 수 없다.
  * 403은 요청 한도에도 오므로, 원인이 분명하지 않은 403은 설치 문제로 보지 않고 일반 조회 실패로 안내한다.
+ * 참고: getInstallation(앱 JWT GET /app/installations/{id})은 정지된 설치를 404/403이 아니라 200 +
+ * suspended_at으로 돌려주므로, 정지는 보통 InstallationInfo.suspended로 먼저 걸러진다. 이 함수의
+ * 403-suspended 분기는 설치 토큰을 발급하는 경로가 403을 줄 때를 대비한 fallback이다.
  */
 function isInstallationGone(error: unknown): boolean {
   if (isRateLimited(error)) return false;
@@ -830,9 +860,11 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
 
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  // 설치가 아직 살아 있는지만 먼저 확인한다 (삭제·정지면 다른 계정으로 다시 연결하도록 안내)
+  // 설치가 아직 살아 있는지 먼저 확인한다 (삭제·정지면 다른 계정으로 다시 연결하도록 안내).
+  // 삭제는 getInstallation이 404로 던지고, 정지(Suspend)는 200 + suspended 플래그로 온다.
+  let installation;
   try {
-    await getInstallation(installationId);
+    installation = await getInstallation(installationId);
   } catch (error) {
     if (!isInstallationGone(error)) {
       console.error(`[github] 저장소 변경: GitHub 조회 실패 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
@@ -842,8 +874,17 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
       return;
     }
     console.warn(`[github] 저장소 변경: 설치를 찾을 수 없음 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
+    // 404(삭제)뿐 아니라 fallback으로 403-suspended도 여기로 오므로 두 경우를 함께 안내한다.
     await interaction.editReply({
       content: `연결된 GitHub 앱 설치가 삭제됐거나 정지돼서 저장소를 불러올 수 없어요.\n아래 버튼을 눌러 다시 연결해 주세요.`,
+      components: [reinstallRow(project.id)],
+    });
+    return;
+  }
+  if (installation.suspended) {
+    console.warn(`[github] 저장소 변경: 설치가 정지됨 (project ${project.id}, installation ${installationId})`);
+    await interaction.editReply({
+      content: `연결된 GitHub 앱 설치가 정지돼서 저장소를 불러올 수 없어요.\nGitHub에서 정지를 해제하거나, 아래 버튼을 눌러 다시 연결해 주세요.`,
       components: [reinstallRow(project.id)],
     });
     return;

@@ -13,6 +13,7 @@ import {
   type MessageComponentInteraction,
   type ModalSubmitInteraction,
 } from "discord.js";
+import { randomBytes } from "node:crypto";
 import type { RequestHandler, Response } from "express";
 import type { Project } from "../../generated/prisma/client.js";
 import { prisma } from "../../global/db/index.js";
@@ -28,7 +29,7 @@ import {
   githubErrorMessage,
   isGithubConnectConfigured,
   isRateLimited,
-  listRepos,
+  listUserRepos,
   verifyUserInstallations,
   type GithubUser,
 } from "./github.client.js";
@@ -43,24 +44,30 @@ import {
  * 3) GitHub 로그인 → Callback URL(/github/callback?code&state)
  *    → 로그인한 사용자가 접근할 수 있는 설치에 installation_id가 있는지 확인
  *      (Setup URL의 installation_id는 주소창에서 바꿀 수 있어서 그대로 믿지 않는다)
- *    → 내 GitHub 계정(github_user_link)은 연결된 계정이 없을 때만 저장한다. 이미 있으면 그대로 두고
- *      (모든 프로젝트의 담당자 지정·알림에 쓰이므로), 로그인한 계정과 다르면 안내 문구에 알린다. 변경은 7)로 한다
- *    → 1)의 안내 메시지를 저장소 선택 메뉴로 바꿈 (저장소가 1개면 선택 없이 바로 연결)
+ *    → 이 설치에서 "로그인한 사용자가 실제로 접근할 수 있는" 저장소만 추린다(listUserRepos).
+ *      설치 전체(listRepos)가 아니므로, 설치에 포함돼 있어도 본인이 못 보는 비공개 저장소는 뺀다.
+ *    → 아직 아무것도 저장하지 않는다. 브라우저에만 일회용 확인 코드를 보여 주고,
+ *      1)의 안내 메시지를 [확인 코드 입력] 버튼으로 바꾼다.
+ *      (로그인 링크만 넘겨받은 다른 사람이 피해자 권한으로 연결을 가로채는 것을 막는 핵심 단계)
+ * 3-1) 확인 코드 입력 (github:confirm → github:confirmSubmit)
+ *    → 흐름을 시작한 사람(= 코드를 모르는 공격자가 아니라 본인)이 코드를 맞히면,
+ *      그때 내 GitHub 계정(github_user_link, 연결된 계정이 없을 때만)과 저장소 선택 단계로 넘어간다.
  * 4) 저장소 선택 (github:repo:<projectId>) → installationId·githubRepo를 함께 저장, 패널 다시 그리기
+ *    고를 수 있는 저장소는 3)에서 확인된, 본인이 접근 가능한 목록뿐이다.
  *    메뉴에 다 못 넣는 저장소(26번째 이후)는 [저장소 이름으로 찾기](github:search → github:searchSubmit)로 고른다.
  *    메뉴를 띄울 때의 연결 상태와 DB가 같을 때만 저장한다 (예전 메뉴가 그사이 바뀐 연결을 덮어쓰지 않게)
  *
  * 저장소 변경 (이미 연결된 패널)
  * 5) [GitHub 레포 변경] (github:change:<projectId>, 서버 관리 권한 필요)
- *    → 지금 연결된 설치(installation)의 다른 저장소를 선택 메뉴로 보여준다 → 고르면 4)와 같다
- *      (설치는 연결할 때 이미 확인했으므로 GitHub 로그인을 다시 하지 않는다.
- *       즉 서버 관리 권한이 있는 사람은 그 설치에 허용된 모든 저장소로 바꿀 수 있다고 본다.
- *       허용 범위는 앱을 설치한 GitHub 계정이 설치할 때 정한 것이다)
+ *    → 설치가 살아 있는지 확인한 뒤 3)과 같이 GitHub 로그인으로 보낸다.
+ *      설치 전체가 아니라 "바꾸려는 사람이 접근할 수 있는" 저장소만 고르게 하려는 것이다.
+ *      로그인 → 확인 코드 → 저장소 선택(지금 저장소는 제외)으로 4)와 같이 이어진다.
  * 6) [다른 계정의 저장소로 변경] (github:reinstall:<projectId>)
  *    → 다른 계정·조직의 저장소로 옮길 때. 1)~4)를 그대로 다시 진행한다
  *
  * 내 GitHub 계정 연결 (이슈 담당자 지정용)
- * 7) [GitHub 계정 연결] · [GitHub 계정 변경] (github:account:<projectId>) → GitHub 로그인 → 3)과 같은 Callback URL → github_user_link 저장
+ * 7) [GitHub 계정 연결] · [GitHub 계정 변경] (github:account:<projectId>) → GitHub 로그인 → 3)과 같은 Callback URL
+ *    → 저장소 연결과 똑같이 확인 코드(3-1)를 통과해야 github_user_link에 저장한다.
  *    변경할 때는 계정 선택 화면이 항상 나오게 한다 (이미 로그인한 계정으로 바로 돌아오지 않게)
  * 8) [GitHub 연결 해제] (github:unlink:<projectId>) → github_user_link 삭제. 알림 설정은 그대로 두고, 다시 연결할 버튼을 남긴다
  *
@@ -103,8 +110,43 @@ interface ConnectionSnapshot {
 interface Selection {
   installationId: bigint;
   base: ConnectionSnapshot;
+  /** 로그인한 사용자가 실제로 접근할 수 있는 저장소만 (설치 전체가 아님) */
+  repos: string[];
   expiresAt: number;
 }
+
+/**
+ * GitHub 로그인을 마친 뒤, 연결을 저장하기 전에 통과해야 하는 본인 확인.
+ *
+ * 왜 필요한가: 콜백은 "로그인한 GitHub 계정이 이 설치에 접근할 수 있는가"만 확인한다.
+ * 디스코드에서 흐름을 시작한 사람과 브라우저에서 로그인한 사람이 같은지는 알 수 없어서,
+ * 공격자가 로그인 링크만 피해자에게 넘겨 피해자의 권한으로 연결을 가로챌 수 있었다.
+ * 그래서 로그인이 끝나면 브라우저에만 일회용 코드를 보여 주고, 디스코드에서 흐름을 시작한
+ * 사람이 그 코드를 입력해야만 저장한다. 둘이 같은 사람이 아니면 코드를 맞출 수 없다.
+ */
+interface PendingConfirm {
+  kind: "install" | "account";
+  /** 브라우저에만 표시되는 일회용 코드 (대문자 hex) */
+  code: string;
+  attempts: number;
+  /** 로그인으로 확인된 GitHub 계정 (코드 확인 후에만 저장한다) */
+  user: GithubUser;
+  // install 전용
+  installationId?: bigint;
+  /** 사용자가 접근할 수 있는 저장소 목록 */
+  repos?: string[];
+  base?: ConnectionSnapshot;
+  expiresAt: number;
+}
+
+/** "projectId:discordUserId"(흐름을 시작한 사람) → 코드 확인 대기 */
+const pendingConfirms = new Map<string, PendingConfirm>();
+/** 디스코드 모달·브라우저에서 코드를 복사하기 쉽도록 짧은 대문자 hex 8자리 (32비트) */
+function newConfirmCode(): string {
+  return randomBytes(4).toString("hex").toUpperCase();
+}
+const CONFIRM_TTL_MS = 10 * 60 * 1000;
+const CONFIRM_MAX_ATTEMPTS = 5;
 
 function snapshotOf(project: Project): ConnectionSnapshot {
   return { installationId: project.githubInstallationId, repo: project.githubRepo };
@@ -121,6 +163,7 @@ function sweepExpired(): void {
   const now = Date.now();
   for (const [key, flow] of flows) if (flow.expiresAt <= now) flows.delete(key);
   for (const [key, selection] of selections) if (selection.expiresAt <= now) selections.delete(key);
+  for (const [key, pending] of pendingConfirms) if (pending.expiresAt <= now) pendingConfirms.delete(key);
 }
 
 // 링크를 열지 않은 흐름도 interaction 객체를 오래 붙잡지 않도록 주기적으로 정리한다
@@ -332,7 +375,7 @@ export const handleCallback: RequestHandler = async (req, res) => {
   const { installationId, interaction } = flow;
 
   // 로그인한 GitHub 사용자가 이 설치에 접근할 수 있는지 확인한다
-  const { user, installationIds } = await verifyUserInstallations(code);
+  const { user, installationIds, token } = await verifyUserInstallations(code);
   if (!installationIds.has(installationId)) {
     console.warn(`[github] 설치 확인 실패 (project ${flow.projectId}, installation ${installationId}, github ${user.login})`);
     await interaction.editReply({ content: EXPIRED_MESSAGE, components: [] }).catch(() => undefined);
@@ -344,56 +387,38 @@ export const handleCallback: RequestHandler = async (req, res) => {
     return sendFail(res, "패널을 찾을 수 없어요. 패널을 다시 올려 주세요.");
   }
 
-  // 연결된 계정이 없을 때만 저장한다. 이미 다른 계정을 연결했다면 모든 프로젝트의 담당자 지정과 알림에 쓰이므로
-  // 저장소를 연결하면서 바꾸지 않고, 그대로 뒀다는 것을 안내한다. 계정 변경은 [GitHub 계정 변경]으로 한다.
-  const keptLogin = await saveUserLinkIfAbsent(consumed.discordUserId, user);
-  const keptNote = keptLogin
-    ? `\n-# 내 GitHub 계정은 이미 **${keptLogin}**으로 연결돼 있어 그대로 두었어요. [알림 등록]의 [GitHub 계정 변경]으로 바꿀 수 있어요.`
-    : "";
-
-  const installation = await getInstallation(installationId);
+  // 이 설치에서 "로그인한 사용자가 실제로 접근할 수 있는" 저장소만 추린다 (설치 전체가 아님).
   // 디스코드 선택 메뉴 value는 100자까지라, 넘는 저장소는 고를 수 없게 뺀다 (자르면 검증이 깨진다)
-  const repos = (await listRepos(installationId)).filter((fullName) => fullName.length <= SELECT_VALUE_MAX);
-  const head = `✅ **${installation.accountLogin}**에 앱을 설치했어요.${keptNote}`;
-  const addRepoLink = `찾는 저장소가 없나요? [GitHub 앱 설정에서 저장소 추가](<${installation.settingsUrl}>)`;
+  const repos = (await listUserRepos(token, installationId)).filter((fullName) => fullName.length <= SELECT_VALUE_MAX);
 
-  try {
-    if (repos.length === 0) {
-      await interaction.editReply({
-        content: `${head}\n고를 수 있는 저장소가 없어요. ${addRepoLink} 후 [GitHub 연결]을 다시 눌러 주세요.`,
-        components: [],
-      });
-    } else if (repos.length === 1) {
-      const only = repos[0]!;
-      const connected = await connectRepo(interaction.client, project.id, installationId, only, snapshotOf(project));
-      await interaction.editReply({
-        content: connected
-          ? `${head}\n✅ **${only}** 저장소를 연결했어요. 이제 패널에서 이슈를 만들 수 있어요.`
-          : CONNECTION_CHANGED_MESSAGE,
-        components: [],
-      });
-    } else {
-      selections.set(selectionKey(project.id, consumed.discordUserId), {
-        installationId,
-        base: snapshotOf(project),
-        expiresAt: Date.now() + SELECTION_TTL_MS,
-      });
-      const tooMany = repos.length > SELECT_MAX_OPTIONS;
-      const overflow = tooMany ? `\n-# ${OVERFLOW_HINT}` : "";
-      await interaction.editReply({
-        content: `${head} 이 패널에서 이슈를 만들 저장소를 골라 주세요.\n-# ${addRepoLink}${overflow}`,
-        components: [
-          repoSelectRow(project.id, repos.slice(0, SELECT_MAX_OPTIONS)),
-          ...(tooMany ? [new ActionRowBuilder<ButtonBuilder>().addComponents(searchButton(project.id))] : []),
-        ],
-      });
-    }
-  } catch (editError) {
-    // 안내 메시지를 사용자가 닫았거나 토큰이 만료된 경우. 저장소가 1개면 연결은 이미 됐다
-    console.error(`[github] 디스코드 안내 메시지 수정 실패 (project ${project.id}):`, errorMessage(editError));
-  }
+  // 로그인한 사람이 디스코드에서 흐름을 시작한 사람과 같은지 확인하기 전까지는 계정도 저장소도 저장하지 않는다.
+  // 브라우저에만 일회용 코드를 보여 주고, 흐름을 시작한 사람이 디스코드에서 그 코드를 입력해야 저장한다.
+  const confirmCode = newConfirmCode();
+  pendingConfirms.set(selectionKey(project.id, consumed.discordUserId), {
+    kind: "install",
+    code: confirmCode,
+    attempts: 0,
+    user,
+    installationId,
+    repos,
+    base: snapshotOf(project),
+    expiresAt: Date.now() + CONFIRM_TTL_MS,
+  });
+  await interaction
+    .editReply({
+      content:
+        "GitHub 로그인을 확인했어요. 브라우저 화면에 표시된 **확인 코드**를 아래 버튼으로 입력하면 연결돼요.\n-# 흐름을 시작한 본인만 입력할 수 있어요. 코드를 다른 사람에게 알려 주지 마세요.",
+      components: [new ActionRowBuilder<ButtonBuilder>().addComponents(confirmButton(project.id))],
+    })
+    .catch((editError: unknown) => {
+      console.error(`[github] 디스코드 안내 메시지 수정 실패 (project ${project.id}):`, errorMessage(editError));
+    });
 
-  sendResultPage(res, { success: true, title: "GitHub 연결 완료", message: "디스코드로 돌아가세요." });
+  sendResultPage(res, {
+    success: true,
+    title: "확인 코드",
+    message: `디스코드로 돌아가 아래 코드를 입력하세요.  코드: ${confirmCode}  —  [GitHub 연결]을 누른 본인만 입력하세요. 다른 사람에게 알려 주면 안 돼요.`,
+  });
 };
 
 // ─────────────────────────────────────────────
@@ -434,9 +459,9 @@ async function applyRepoChoice(
   selection: Selection,
   input: string,
 ): Promise<void> {
-  // 선택지를 그대로 믿지 않고, 이 설치가 실제로 접근할 수 있는 저장소인지 다시 확인한다
-  const repos = await listRepos(selection.installationId);
-  const chosen = matchRepo(repos, input);
+  // 선택지를 그대로 믿지 않고, 로그인한 사용자가 접근할 수 있다고 확인된 저장소인지 다시 맞춘다.
+  // (설치 전체가 아니라 그 사용자가 볼 수 있는 저장소 목록이라, 남의 비공개 저장소는 고를 수 없다)
+  const chosen = matchRepo(selection.repos, input);
   if (!chosen) {
     await interaction.editReply({
       content: `\`${input.trim().slice(0, 100)}\` 저장소를 찾을 수 없거나 앱 권한이 없어요. 패널에서 다시 시작해 주세요.`,
@@ -531,7 +556,198 @@ async function handleRepoSearchSubmit(interaction: RoutableInteraction, project:
 }
 
 // ─────────────────────────────────────────────
-// 5) [GitHub 레포 변경] 버튼: 같은 설치의 다른 저장소로 바꾸기
+// 본인 확인 (구멍 1 방지)
+// GitHub 로그인을 마치면 브라우저에만 일회용 코드를 보여 주고, 디스코드에서 흐름을 시작한 사람이
+// 그 코드를 입력해야 연결을 저장한다. 로그인 링크만 넘겨받은 다른 사람은 코드를 알 수 없다.
+// ─────────────────────────────────────────────
+const CONFIRM_INPUT = "code";
+
+function confirmButton(projectId: number): ButtonBuilder {
+  return new ButtonBuilder()
+    .setCustomId(buildCustomId(GITHUB_FEATURE, "confirm", projectId))
+    .setLabel("확인 코드 입력")
+    .setStyle(ButtonStyle.Primary);
+}
+
+function takePending(interaction: RoutableInteraction, project: Project): PendingConfirm | null {
+  sweepExpired();
+  return pendingConfirms.get(selectionKey(project.id, interaction.user.id)) ?? null;
+}
+
+async function handleConfirm(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isButton()) return;
+  if (!takePending(interaction, project)) {
+    await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
+    return;
+  }
+  await interaction.showModal(
+    new ModalBuilder()
+      .setCustomId(buildCustomId(GITHUB_FEATURE, "confirmSubmit", project.id))
+      .setTitle("확인 코드 입력")
+      .addLabelComponents(
+        new LabelBuilder()
+          .setLabel("확인 코드")
+          .setDescription("GitHub 로그인 뒤 브라우저 화면에 표시된 코드")
+          .setTextInputComponent(
+            new TextInputBuilder()
+              .setCustomId(CONFIRM_INPUT)
+              .setStyle(TextInputStyle.Short)
+              .setRequired(true)
+              .setMaxLength(16),
+          ),
+      ),
+  );
+}
+
+async function handleConfirmSubmit(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isModalSubmit() || !interaction.isFromMessage()) return;
+  const key = selectionKey(project.id, interaction.user.id);
+  const pending = takePending(interaction, project);
+  if (!pending) {
+    await interaction.update({ content: EXPIRED_MESSAGE, components: [] });
+    return;
+  }
+
+  const entered = interaction.fields.getTextInputValue(CONFIRM_INPUT).trim().replace(/\s+/g, "").toUpperCase();
+  if (entered !== pending.code) {
+    pending.attempts += 1;
+    if (pending.attempts >= CONFIRM_MAX_ATTEMPTS) {
+      pendingConfirms.delete(key);
+      await interaction.update({ content: "확인 코드를 여러 번 틀렸어요. 패널에서 다시 시작해 주세요.", components: [] });
+      return;
+    }
+    await interaction.reply({
+      content: `확인 코드가 일치하지 않아요. 브라우저 화면의 코드를 다시 확인해 주세요. (남은 횟수 ${CONFIRM_MAX_ATTEMPTS - pending.attempts}회)`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  pendingConfirms.delete(key);
+  await interaction.deferUpdate();
+
+  if (pending.kind === "account") {
+    await saveUserLink(interaction.user.id, pending.user);
+    console.log(`[github] 계정 연결 (discord ${interaction.user.id}, github ${pending.user.login})`);
+    await interaction.editReply({
+      content: `✅ GitHub 계정 **${pending.user.login}**을 연결했어요. 이슈 담당자 지정과 등록한 알림에 이 계정을 사용해요. 알림은 개인 설정에 따라 다음 정기 검사부터 적용돼요.`,
+      components: [],
+    });
+    return;
+  }
+
+  // install: 코드가 맞았으니 이제 계정(없을 때만)과 저장소를 저장한다
+  const keptLogin = await saveUserLinkIfAbsent(interaction.user.id, pending.user);
+  const keptNote = keptLogin
+    ? `\n-# 내 GitHub 계정은 이미 **${keptLogin}**으로 연결돼 있어 그대로 두었어요. [알림 등록]의 [GitHub 계정 변경]으로 바꿀 수 있어요.`
+    : "";
+  await presentRepoStep(interaction, project, pending.installationId!, pending.repos ?? [], pending.base!, keptNote);
+}
+
+/**
+ * 코드 확인을 마친 뒤, 사용자가 접근할 수 있는 저장소를 고르게 한다 (저장소 1개면 바로 연결).
+ * 저장소 변경(base.repo가 있을 때)이면 지금 저장소를 목록에서 빼고 재설치 버튼을 함께 보여 준다.
+ * interaction은 이미 deferUpdate 한 상태여야 한다.
+ */
+async function presentRepoStep(
+  interaction: MessageComponentInteraction | ModalSubmitInteraction,
+  project: Project,
+  installationId: bigint,
+  userRepos: string[],
+  base: ConnectionSnapshot,
+  keptNote: string,
+): Promise<void> {
+  const changing = base.repo !== null;
+  const choices = userRepos.filter((fullName) => fullName !== base.repo);
+
+  let installation;
+  try {
+    installation = await getInstallation(installationId);
+  } catch (error) {
+    console.error(`[github] 설치 조회 실패 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
+    await interaction.editReply({ content: "GitHub 정보를 불러오지 못했어요. 패널에서 다시 시작해 주세요.", components: [] }).catch(() => undefined);
+    return;
+  }
+  const addRepoLink = `찾는 저장소가 없나요? [GitHub 앱 설정에서 저장소 추가](<${installation.settingsUrl}>)`;
+  const head = changing
+    ? `지금은 **${base.repo}** 저장소에 이슈를 만들고 있어요.`
+    : `✅ **${installation.accountLogin}**에 로그인했어요.${keptNote}`;
+
+  try {
+    if (choices.length === 0) {
+      await interaction.editReply({
+        content: changing
+          ? `${head}\n바꿀 수 있는 다른 저장소가 없어요. ${addRepoLink} 후 다시 눌러 주세요.`
+          : `${head}\n연결할 수 있는 저장소가 없어요. 접근 권한이 있는 저장소를 앱에 추가한 뒤 [GitHub 연결]을 다시 눌러 주세요.\n-# ${addRepoLink}`,
+        components: changing ? [reinstallRow(project.id)] : [],
+      });
+      return;
+    }
+    if (choices.length === 1) {
+      const only = choices[0]!;
+      const connected = await connectRepo(interaction.client, project.id, installationId, only, base);
+      await interaction.editReply({
+        content: connected
+          ? changing
+            ? `✅ 이슈를 만들 저장소를 **${only}**(으)로 바꿨어요.\n-# 이전 저장소: ${base.repo}`
+            : `${head}\n✅ **${only}** 저장소를 연결했어요. 이제 패널에서 이슈를 만들 수 있어요.`
+          : CONNECTION_CHANGED_MESSAGE,
+        components: [],
+      });
+      return;
+    }
+
+    selections.set(selectionKey(project.id, interaction.user.id), {
+      installationId,
+      base,
+      repos: choices,
+      expiresAt: Date.now() + SELECTION_TTL_MS,
+    });
+    const tooMany = choices.length > SELECT_MAX_OPTIONS;
+    const overflow = tooMany ? `\n-# ${OVERFLOW_HINT}` : "";
+    const extra = changing ? reinstallRow(project.id) : new ActionRowBuilder<ButtonBuilder>();
+    if (tooMany) extra.addComponents(searchButton(project.id));
+    const rows: (ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>)[] = [
+      repoSelectRow(project.id, choices.slice(0, SELECT_MAX_OPTIONS), changing ? "바꿀 저장소를 골라 주세요" : undefined),
+    ];
+    if (extra.components.length > 0) rows.push(extra);
+    await interaction.editReply({
+      content: `${head} ${changing ? "바꿀" : "이슈를 만들"} 저장소를 골라 주세요.\n-# ${addRepoLink}${overflow}`,
+      components: rows,
+    });
+  } catch (editError) {
+    console.error(`[github] 저장소 선택 안내 실패 (project ${project.id}): ${errorMessage(editError)}`);
+  }
+}
+
+/**
+ * 이미 설치된(installationId) 저장소를 바꿀 때, 본인이 접근할 수 있는 저장소만 고르도록 GitHub 로그인으로 보낸다.
+ * 앱 설치 화면은 건너뛰고 바로 사용자 인증만 한다. interaction은 이미 defer 한 상태여야 한다.
+ */
+async function startRepoLoginFlow(interaction: MessageComponentInteraction, project: Project, installationId: bigint): Promise<void> {
+  const guildId = toStringId(project.guildId);
+  await ensureGuild(guildId); // oauth_state의 FK
+  const key = selectionKey(project.id, interaction.user.id);
+  pendingConfirms.delete(key);
+  selections.delete(key);
+  const state = await createState("github_user", guildId, interaction.user.id);
+  cancelFlowsOf(project.id);
+  flows.set(state, { kind: "install", projectId: project.id, interaction, installationId, expiresAt: Date.now() + STATE_TTL_MS });
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setLabel("GitHub 로그인")
+      .setStyle(ButtonStyle.Link)
+      .setURL(buildUserAuthorizeUrl(state, { selectAccount: true })),
+  );
+  await interaction.editReply({
+    content:
+      "본인이 접근할 수 있는 저장소만 보여 드리기 위해 GitHub 로그인이 필요해요. 아래 버튼으로 로그인해 주세요.\n-# 링크는 10분 동안 쓸 수 있어요.",
+    components: [row],
+  });
+}
+
+// ─────────────────────────────────────────────
+// 5) [GitHub 레포 변경] 버튼: 같은 설치의 다른 저장소로 바꾸기 (본인이 접근 가능한 저장소만)
 // ─────────────────────────────────────────────
 
 /**
@@ -579,19 +795,14 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
 
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  let installation;
-  let repos;
+  // 설치가 아직 살아 있는지만 먼저 확인한다 (삭제·정지면 다른 계정으로 다시 연결하도록 안내)
   try {
-    // 메뉴에는 SELECT_MAX_OPTIONS개만 보이므로 저장소는 첫 페이지만 받는다 (선택 후 4)에서 전체로 다시 확인한다)
-    [installation, repos] = await Promise.all([
-      getInstallation(installationId),
-      listRepos(installationId, { maxPages: 1 }),
-    ]);
+    await getInstallation(installationId);
   } catch (error) {
     if (!isInstallationGone(error)) {
       console.error(`[github] 저장소 변경: GitHub 조회 실패 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
       await interaction
-        .editReply({ content: "GitHub에서 저장소 목록을 불러오지 못했어요. 잠시 후 다시 눌러 주세요.", components: [] })
+        .editReply({ content: "GitHub에서 설치 정보를 불러오지 못했어요. 잠시 후 다시 눌러 주세요.", components: [] })
         .catch(() => undefined);
       return;
     }
@@ -603,36 +814,16 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
     return;
   }
 
-  // 선택 메뉴 value는 100자까지라 넘는 저장소는 뺀다 (3)과 같음). 지금 저장소는 고를 필요가 없으므로 뺀다
-  const choices = repos.filter((fullName) => fullName.length <= SELECT_VALUE_MAX && fullName !== current);
-  const head = `지금은 **${current}** 저장소에 이슈를 만들고 있어요.`;
-  const addRepoLink = `찾는 저장소가 없나요? [GitHub 앱 설정에서 저장소 추가](<${installation.settingsUrl}>)`;
-
-  if (choices.length === 0) {
-    await interaction.editReply({
-      content: `${head}\n**${installation.accountLogin}**에서 바꿀 수 있는 다른 저장소가 없어요. ${addRepoLink} 후 다시 눌러 주세요.`,
-      components: [reinstallRow(project.id)],
-    });
-    return;
+  // 설치에 포함된 저장소라도 본인이 못 보는 비공개 저장소로는 바꾸지 못하게, GitHub 로그인으로 본인을 확인한다.
+  // 로그인 뒤 접근 가능한 저장소만 골라 주고, 확인 코드까지 통과해야 저장한다 (handleCallback → presentRepoStep).
+  try {
+    await startRepoLoginFlow(interaction, project, installationId);
+  } catch (error) {
+    console.error(`[github] 저장소 변경: 로그인 안내 실패 (project ${project.id}, ${errorMessage(error)})`);
+    await interaction
+      .editReply({ content: "GitHub 로그인을 시작하지 못했어요. 잠시 후 패널에서 다시 시작해 주세요.", components: [] })
+      .catch(() => undefined);
   }
-
-  // 고르면 4) handleRepoSelect(또는 이름 입력)가 처리한다
-  selections.set(selectionKey(project.id, interaction.user.id), {
-    installationId,
-    base: snapshotOf(project),
-    expiresAt: Date.now() + SELECTION_TTL_MS,
-  });
-  const tooMany = choices.length > SELECT_MAX_OPTIONS;
-  const overflow = tooMany ? `\n-# ${OVERFLOW_HINT}` : "";
-  const buttons = reinstallRow(project.id);
-  if (tooMany) buttons.addComponents(searchButton(project.id));
-  await interaction.editReply({
-    content: `${head} 바꿀 저장소를 골라 주세요.\n-# ${addRepoLink}${overflow}`,
-    components: [
-      repoSelectRow(project.id, choices.slice(0, SELECT_MAX_OPTIONS), "바꿀 저장소를 골라 주세요"),
-      buttons,
-    ],
-  });
 }
 
 // ─────────────────────────────────────────────
@@ -756,12 +947,29 @@ async function handleAccountLink(interaction: RoutableInteraction, project: Proj
 
 async function finishAccountLink(res: Response, code: string, discordUserId: string, flow: Flow): Promise<void> {
   const { user } = await verifyUserInstallations(code);
-  await saveUserLink(discordUserId, user);
-  console.log(`[github] 계정 연결 (discord ${discordUserId}, github ${user.login})`);
+
+  // 계정 연결도 로그인 링크만 넘겨받은 다른 사람이 가로챌 수 있으므로, 흐름을 시작한 사람이
+  // 브라우저에 표시된 코드를 디스코드에서 입력해야만 저장한다 (저장소 연결과 같은 방식).
+  const confirmCode = newConfirmCode();
+  pendingConfirms.set(selectionKey(flow.projectId, discordUserId), {
+    kind: "account",
+    code: confirmCode,
+    attempts: 0,
+    user,
+    expiresAt: Date.now() + CONFIRM_TTL_MS,
+  });
   await flow.interaction
-    .editReply({ content: `✅ GitHub 계정 **${user.login}**을 연결했어요. 이슈 담당자 지정과 등록한 알림에 이 계정을 사용해요. 알림은 개인 설정에 따라 다음 정기 검사부터 적용돼요.`, components: [] })
+    .editReply({
+      content:
+        "GitHub 로그인을 확인했어요. 브라우저 화면에 표시된 **확인 코드**를 아래 버튼으로 입력하면 계정이 연결돼요.\n-# 흐름을 시작한 본인만 입력할 수 있어요. 코드를 다른 사람에게 알려 주지 마세요.",
+      components: [new ActionRowBuilder<ButtonBuilder>().addComponents(confirmButton(flow.projectId))],
+    })
     .catch(() => undefined);
-  sendResultPage(res, { success: true, title: "GitHub 계정 연결 완료", message: "디스코드로 돌아가세요." });
+  sendResultPage(res, {
+    success: true,
+    title: "확인 코드",
+    message: `디스코드로 돌아가 아래 코드를 입력하세요.  코드: ${confirmCode}  —  [GitHub 계정 연결]을 누른 본인만 입력하세요. 다른 사람에게 알려 주면 안 돼요.`,
+  });
 }
 
 export async function handleGithubInteraction(
@@ -778,4 +986,6 @@ export async function handleGithubInteraction(
   else if (action === "reinstall") await handleReinstall(interaction, project);
   else if (action === "account") await handleAccountLink(interaction, project);
   else if (action === "unlink") await handleAccountUnlink(interaction, project);
+  else if (action === "confirm") await handleConfirm(interaction, project);
+  else if (action === "confirmSubmit") await handleConfirmSubmit(interaction, project);
 }

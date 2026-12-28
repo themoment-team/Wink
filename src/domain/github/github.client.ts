@@ -185,11 +185,24 @@ export interface GithubUser {
   login: string;
 }
 
+/** 사용자 토큰으로 GitHub REST API GET 요청. 토큰은 메모리에서만 쓰고 저장·로그에 남기지 않는다 */
+async function githubUserGet<T>(token: string, path: string): Promise<T> {
+  const response = await fetch(`https://api.github.com${path}`, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    },
+  });
+  if (!response.ok) throw new Error(`GitHub 요청 실패: GET ${path.split("?")[0]} (status=${response.status})`);
+  return (await response.json()) as T;
+}
+
 /**
- * 콜백의 code를 사용자 토큰으로 바꾸고, 사용자 정보와 그 사용자가 접근할 수 있는 이 앱의 설치 ID 목록을 반환한다.
- * 토큰은 확인에만 쓰고 저장하지 않는다.
+ * 콜백의 code를 사용자 토큰으로 바꾸고, 사용자 정보와 그 사용자가 접근할 수 있는 이 앱의 설치 ID 목록,
+ * 그리고 이후 저장소 범위 확인에 쓸 사용자 토큰을 반환한다. 토큰은 호출한 쪽에서 즉시 쓰고 저장하지 않는다.
  */
-export async function verifyUserInstallations(code: string): Promise<{ user: GithubUser; installationIds: Set<bigint> }> {
+export async function verifyUserInstallations(code: string): Promise<{ user: GithubUser; installationIds: Set<bigint>; token: string }> {
   const { GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET } = config;
   if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
     throw new Error(".env에 GITHUB_CLIENT_ID와 GITHUB_CLIENT_SECRET을 설정해 주세요.");
@@ -207,28 +220,35 @@ export async function verifyUserInstallations(code: string): Promise<{ user: Git
   }
 
   const token = tokenBody.access_token;
-  /** 사용자 토큰으로 GitHub REST API GET 요청 */
-  async function getAsUser<T>(path: string): Promise<T> {
-    const response = await fetch(`https://api.github.com${path}`, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "X-GitHub-Api-Version": GITHUB_API_VERSION,
-      },
-    });
-    if (!response.ok) throw new Error(`GitHub 요청 실패: GET ${path.split("?")[0]} (status=${response.status})`);
-    return (await response.json()) as T;
-  }
-
-  const me = await getAsUser<{ id: number; login: string }>("/user");
+  const me = await githubUserGet<{ id: number; login: string }>(token, "/user");
   const installationIds = new Set<bigint>();
   const perPage = 100;
   for (let page = 1; ; page++) {
-    const data = await getAsUser<{ installations: { id: number }[] }>(`/user/installations?per_page=${perPage}&page=${page}`);
+    const data = await githubUserGet<{ installations: { id: number }[] }>(token, `/user/installations?per_page=${perPage}&page=${page}`);
     for (const installation of data.installations) installationIds.add(toBigIntId(String(installation.id)));
     if (data.installations.length < perPage) break;
   }
-  return { user: { id: toBigIntId(String(me.id)), login: me.login }, installationIds };
+  return { user: { id: toBigIntId(String(me.id)), login: me.login }, installationIds, token };
+}
+
+/**
+ * 로그인한 사용자가 이 설치에서 **실제로 접근할 수 있는** 저장소 목록("owner/repo")을 반환한다.
+ * 설치 권한(listRepos)이 아니라 사용자 권한으로 조회하므로, 그 설치에 포함돼 있어도
+ * 사용자가 볼 수 없는 비공개 저장소는 빠진다. 토큰은 저장하지 않는다.
+ */
+export async function listUserRepos(token: string, installationId: bigint): Promise<string[]> {
+  const id = toOctokitId(installationId);
+  const perPage = 100;
+  const repos = new Set<string>();
+  for (let page = 1; ; page++) {
+    const data = await githubUserGet<{ repositories: { full_name: string }[] }>(
+      token,
+      `/user/installations/${id}/repositories?per_page=${perPage}&page=${page}`,
+    );
+    for (const repo of data.repositories) repos.add(repo.full_name);
+    if (data.repositories.length < perPage) break;
+  }
+  return [...repos];
 }
 
 export type InstallationOctokit = Awaited<ReturnType<App["getInstallationOctokit"]>>;

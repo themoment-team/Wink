@@ -78,7 +78,7 @@ function panelEmbed({ notion, repo }: PanelState): EmbedBuilder {
         "- 태스크를 저장할 페이지를 골라요.",
         "",
         githubLine,
-        "- 이슈를 만들 저장소를 골라요.",
+        repo !== null ? "- 이슈를 만들고 조회할 수 있어요." : "- 이슈를 만들 저장소를 골라요.",
       ].join("\n"),
     );
 }

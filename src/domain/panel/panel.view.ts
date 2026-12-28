@@ -78,22 +78,22 @@ function panelEmbed({ notion, repo }: PanelState): EmbedBuilder {
         "- 태스크를 저장할 페이지를 골라요.",
         "",
         githubLine,
-        "- 이슈를 만들 저장소를 골라요.",
+        repo !== null ? "- 이슈를 만들고 조회할 수 있어요." : "- 이슈를 만들 저장소를 골라요.",
       ].join("\n"),
     );
 }
 
 function panelComponents({ notion, repo }: PanelState, projectId: number): ActionRowBuilder<ButtonBuilder>[] {
-  if (notion !== null && repo !== null) {
-    return [
-      buttonRow(["taskCreate", "taskEdit", "taskDelete"], projectId),
-      buttonRow(["issueCreate", "issueList"], projectId),
-      buttonRow(["notionSettings", "githubChange", "alertSubscribe", "alertSettings"], projectId),
-    ];
-  }
-  const keys: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
-  if (repo !== null) keys.push("alertSubscribe", "alertSettings");
-  return [buttonRow(keys, projectId)];
+  const rows: PanelButtonKey[][] = [];
+  if (notion !== null && repo !== null) rows.push(["taskCreate", "taskEdit", "taskDelete"]);
+  // 이슈·알림은 GitHub만 쓰므로 노션 연결 없이도 보여준다
+  if (repo !== null) rows.push(["issueCreate", "issueList"]);
+
+  const settings: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
+  if (repo !== null) settings.push("alertSubscribe", "alertSettings");
+  rows.push(settings);
+
+  return rows.map((keys) => buttonRow(keys, projectId));
 }
 
 export function buildPanelMessage(project: Project): PanelMessage {

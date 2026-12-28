@@ -84,20 +84,16 @@ function panelEmbed({ notion, repo }: PanelState): EmbedBuilder {
 }
 
 function panelComponents({ notion, repo }: PanelState, projectId: number): ActionRowBuilder<ButtonBuilder>[] {
-  if (notion !== null && repo !== null) {
-    return [
-      buttonRow(["taskCreate", "taskEdit", "taskDelete"], projectId),
-      buttonRow(["issueCreate", "issueList"], projectId),
-      buttonRow(["notionSettings", "githubChange", "alertSubscribe", "alertSettings"], projectId),
-    ];
-  }
-  const keys: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
-  if (repo === null) return [buttonRow(keys, projectId)];
+  const rows: PanelButtonKey[][] = [];
+  if (notion !== null && repo !== null) rows.push(["taskCreate", "taskEdit", "taskDelete"]);
   // 이슈·알림은 GitHub만 쓰므로 노션 연결 없이도 보여준다
-  return [
-    buttonRow(["issueCreate", "issueList"], projectId),
-    buttonRow([...keys, "alertSubscribe", "alertSettings"], projectId),
-  ];
+  if (repo !== null) rows.push(["issueCreate", "issueList"]);
+
+  const settings: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
+  if (repo !== null) settings.push("alertSubscribe", "alertSettings");
+  rows.push(settings);
+
+  return rows.map((keys) => buttonRow(keys, projectId));
 }
 
 export function buildPanelMessage(project: Project): PanelMessage {

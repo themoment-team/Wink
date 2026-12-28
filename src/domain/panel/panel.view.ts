@@ -92,8 +92,12 @@ function panelComponents({ notion, repo }: PanelState, projectId: number): Actio
     ];
   }
   const keys: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
-  if (repo !== null) keys.push("alertSubscribe", "alertSettings");
-  return [buttonRow(keys, projectId)];
+  if (repo === null) return [buttonRow(keys, projectId)];
+  // 이슈·알림은 GitHub만 쓰므로 노션 연결 없이도 보여준다
+  return [
+    buttonRow(["issueCreate", "issueList"], projectId),
+    buttonRow([...keys, "alertSubscribe", "alertSettings"], projectId),
+  ];
 }
 
 export function buildPanelMessage(project: Project): PanelMessage {

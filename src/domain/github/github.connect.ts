@@ -293,6 +293,23 @@ export const handleSetup: RequestHandler = async (req, res) => {
     return;
   }
 
+  // 앱 설정에서 저장소를 추가·제거한 뒤 'Redirect on update'로 돌아온 경우. 우리 흐름에서 시작한 게
+  // 아니라 state가 없으므로, 아래 !consumed 검사의 "링크가 만료됐어요" 실패 화면으로 떨어지면 안 된다.
+  // 저장은 하지 않고(설치 변경은 GitHub에서 이미 끝났다), 디스코드에서 다시 누르라고 안내만 한다.
+  if (setupAction === "update") {
+    if (flow) {
+      await flow.interaction
+        .editReply({ content: "저장소 접근 설정을 바꿨어요. 디스코드에서 [GitHub 연결] 또는 [GitHub 설정]을 다시 눌러 주세요.", components: [] })
+        .catch(() => undefined);
+    }
+    sendResultPage(res, {
+      success: true,
+      title: "저장소 설정을 반영했어요",
+      message: "디스코드로 돌아가 [GitHub 연결] 또는 [GitHub 설정]을 다시 눌러 주세요.",
+    });
+    return;
+  }
+
   if (!consumed) return sendFail(res, "링크가 만료됐어요. 디스코드에서 [GitHub 연결]을 다시 눌러 주세요.");
   // 봇이 재시작되어 안내 메시지를 잃어버린 경우
   if (!flow) return sendFail(res, "앱 설치는 끝났어요. 디스코드에서 [GitHub 연결]을 한 번 더 눌러 주세요.", "다시 시도해 주세요");
@@ -830,9 +847,11 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
 
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  // 설치가 아직 살아 있는지만 먼저 확인한다 (삭제·정지면 다른 계정으로 다시 연결하도록 안내)
+  // 설치가 아직 살아 있는지 먼저 확인한다 (삭제·정지면 다른 계정으로 다시 연결하도록 안내).
+  // 삭제는 getInstallation이 404로 던지고, 정지(Suspend)는 200 + suspended 플래그로 온다.
+  let installation;
   try {
-    await getInstallation(installationId);
+    installation = await getInstallation(installationId);
   } catch (error) {
     if (!isInstallationGone(error)) {
       console.error(`[github] 저장소 변경: GitHub 조회 실패 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
@@ -843,7 +862,15 @@ async function handleChange(interaction: RoutableInteraction, project: Project):
     }
     console.warn(`[github] 저장소 변경: 설치를 찾을 수 없음 (project ${project.id}, installation ${installationId}, ${errorMessage(error)})`);
     await interaction.editReply({
-      content: `연결된 GitHub 앱 설치가 삭제됐거나 정지돼서 저장소를 불러올 수 없어요.\n아래 버튼을 눌러 다시 연결해 주세요.`,
+      content: `연결된 GitHub 앱 설치가 삭제돼서 저장소를 불러올 수 없어요.\n아래 버튼을 눌러 다시 연결해 주세요.`,
+      components: [reinstallRow(project.id)],
+    });
+    return;
+  }
+  if (installation.suspended) {
+    console.warn(`[github] 저장소 변경: 설치가 정지됨 (project ${project.id}, installation ${installationId})`);
+    await interaction.editReply({
+      content: `연결된 GitHub 앱 설치가 정지돼서 저장소를 불러올 수 없어요.\nGitHub에서 정지를 해제하거나, 아래 버튼을 눌러 다시 연결해 주세요.`,
       components: [reinstallRow(project.id)],
     });
     return;

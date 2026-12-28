@@ -141,10 +141,14 @@ export interface InstallationInfo {
   accountLogin: string;
   /** 이 설치의 저장소 선택 설정 페이지 */
   settingsUrl: string;
+  /** 설치가 정지(Suspend)된 상태인지. 정지된 설치로는 저장소에 접근할 수 없다 */
+  suspended: boolean;
 }
 
 /**
- * 설치 정보를 앱 권한으로 조회한다. 이 앱의 설치가 아니면 Octokit 에러(404)를 던진다.
+ * 설치 정보를 앱 권한으로 조회한다. 이 앱의 설치가 아니면(삭제 포함) Octokit 에러(404)를 던진다.
+ * 정지(Suspend)된 설치는 이 엔드포인트가 200으로 돌려주므로(suspended_at로 구분), 404처럼 던지지 않고
+ * suspended 플래그로 알린다. 호출한 쪽이 삭제(404)와 정지를 모두 "재연결 필요"로 처리할 수 있다.
  */
 export async function getInstallation(installationId: bigint): Promise<InstallationInfo> {
   const { data } = await getApp().octokit.request("GET /app/installations/{installation_id}", {
@@ -158,7 +162,7 @@ export async function getInstallation(installationId: bigint): Promise<Installat
   const settingsUrl = isOrg
     ? `https://github.com/organizations/${login}/settings/installations/${installationId}`
     : `https://github.com/settings/installations/${installationId}`;
-  return { accountLogin: login, settingsUrl };
+  return { accountLogin: login, settingsUrl, suspended: data.suspended_at != null };
 }
 
 // ─────────────────────────────────────────────

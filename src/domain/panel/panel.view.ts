@@ -89,9 +89,9 @@ function panelComponents({ notion, repo }: PanelState, projectId: number): Actio
   // 이슈·알림은 GitHub만 쓰므로 노션 연결 없이도 보여준다
   if (repo !== null) rows.push(["issueCreate", "issueList"]);
 
-  const settings: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
-  if (repo !== null) settings.push("alertSubscribe", "alertSettings");
-  rows.push(settings);
+  rows.push([notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"]);
+  // 프로젝트 연결 설정과 개인 설정을 다른 줄에 둔다 (디스코드는 한 줄에 버튼 5개까지)
+  if (repo !== null) rows.push(["githubAccount", "alertSubscribe", "alertSettings"]);
 
   return rows.map((keys) => buttonRow(keys, projectId));
 }

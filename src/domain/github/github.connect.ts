@@ -66,6 +66,7 @@ import {
  *    → 다른 계정·조직의 저장소로 옮길 때. 1)~4)를 그대로 다시 진행한다
  *
  * 내 GitHub 계정 연결 (이슈 담당자 지정용)
+ *    패널 [GitHub 계정] (github:accountInfo:<projectId>, 권한 필요 없음)에서 알림 등록 없이 확인·연결·변경·해제한다
  * 7) [GitHub 계정 연결] · [GitHub 계정 변경] (github:account:<projectId>) → GitHub 로그인 → 3)과 같은 Callback URL
  *    → 저장소 연결과 똑같이 확인 코드(3-1)를 통과해야 github_user_link에 저장한다.
  *    변경할 때는 계정 선택 화면이 항상 나오게 한다 (이미 로그인한 계정으로 바로 돌아오지 않게)
@@ -378,11 +379,11 @@ export const handleCallback: RequestHandler = async (req, res) => {
   const consumed = await consumeState(state, "github_user");
   const flow = takeFlow(state);
   // 계정 연결(7)은 연결이 끝난 패널에서 시작하므로 [GitHub 연결] 버튼이 없다
-  const retryButton = flow?.kind === "account" ? "[이슈 생성]" : "[GitHub 연결]";
+  const retryButton = flow?.kind === "account" ? "[GitHub 계정]" : "[GitHub 연결]";
 
   if (error === "access_denied") {
     if (flow) {
-      const expired = flow.kind === "account" ? "GitHub 로그인을 취소했어요. [이슈 생성]을 다시 눌러 주세요." : EXPIRED_MESSAGE;
+      const expired = flow.kind === "account" ? "GitHub 로그인을 취소했어요. 패널의 [GitHub 계정]을 다시 눌러 주세요." : EXPIRED_MESSAGE;
       await flow.interaction.editReply({ content: expired, components: [] }).catch(() => undefined);
     }
     return sendFail(res, `GitHub 로그인을 취소했어요. 디스코드에서 ${retryButton}을 다시 눌러 주세요.`);
@@ -692,7 +693,7 @@ async function handleConfirmSubmit(interaction: RoutableInteraction, project: Pr
   // install: 코드가 맞았으니 이제 계정(없을 때만)과 저장소를 저장한다
   const keptLogin = await saveUserLinkIfAbsent(interaction.user.id, pending.user);
   const keptNote = keptLogin
-    ? `\n-# 내 GitHub 계정은 이미 **${keptLogin}**으로 연결돼 있어 그대로 두었어요. [알림 등록]의 [GitHub 계정 변경]으로 바꿀 수 있어요.`
+    ? `\n-# 내 GitHub 계정은 이미 **${keptLogin}**으로 연결돼 있어 그대로 두었어요. 패널의 [GitHub 계정]에서 바꿀 수 있어요.`
     : "";
   await presentRepoStep(interaction, project, pending.installationId!, pending.repos ?? [], pending.base!, keptNote);
 }
@@ -984,6 +985,22 @@ export function githubAccountManageButtons(projectId: number): ButtonBuilder[] {
   ];
 }
 
+/** 패널 [GitHub 계정]: 알림 구독을 만들지 않고 연결된 계정을 보여 주고 연결·변경·해제 버튼을 띄운다 */
+async function handleAccountInfo(interaction: RoutableInteraction, project: Project): Promise<void> {
+  if (!interaction.isButton()) return;
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const link = await prisma.githubUserLink.findUnique({ where: { discordUserId: toBigIntId(interaction.user.id) } });
+  await interaction.editReply({
+    content: link
+      ? `연결된 GitHub 계정: **${link.githubLogin}**\n이슈 담당자 지정과 등록한 알림에 사용하며, 모든 프로젝트에서 같은 계정을 사용해요.`
+      : "연결된 GitHub 계정이 없어요. 계정을 연결하면 이슈 담당자 지정과 등록한 알림에 사용해요.",
+    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
+      ...(link ? githubAccountManageButtons(project.id) : [githubAccountButton(project.id)]),
+    )],
+    allowedMentions: { parse: [] },
+  });
+}
+
 async function handleAccountUnlink(interaction: RoutableInteraction, project: Project): Promise<void> {
   if (!interaction.isButton()) return;
   const discordUserId = toBigIntId(interaction.user.id);
@@ -1065,6 +1082,7 @@ export async function handleGithubInteraction(
   else if (action === "searchSubmit") await handleRepoSearchSubmit(interaction, project);
   else if (action === "change") await handleChange(interaction, project);
   else if (action === "reinstall") await handleReinstall(interaction, project);
+  else if (action === "accountInfo") await handleAccountInfo(interaction, project);
   else if (action === "account") await handleAccountLink(interaction, project);
   else if (action === "unlink") await handleAccountUnlink(interaction, project);
   else if (action === "confirm") await handleConfirm(interaction, project);

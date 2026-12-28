@@ -90,7 +90,7 @@ function panelComponents({ notion, repo }: PanelState, projectId: number): Actio
   if (repo !== null) rows.push(["issueCreate", "issueList"]);
 
   const settings: PanelButtonKey[] = [notion !== null ? "notionSettings" : "notionConnect", repo !== null ? "githubChange" : "githubConnect"];
-  if (repo !== null) settings.push("alertSubscribe", "alertSettings");
+  if (repo !== null) settings.push("githubAccount", "alertSubscribe", "alertSettings");
   rows.push(settings);
 
   return rows.map((keys) => buttonRow(keys, projectId));

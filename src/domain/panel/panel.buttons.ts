@@ -20,6 +20,7 @@ export const PANEL_BUTTONS = {
   notionSettings: { feature: "notion", action: "settings", label: "Notion 설정", style: ButtonStyle.Secondary, emoji: "notion" },
   githubConnect: { feature: "github", action: "connect", label: "GitHub 연결", style: ButtonStyle.Success, emoji: "github" },
   githubChange: { feature: "github", action: "change", label: "GitHub 설정", style: ButtonStyle.Secondary, emoji: "github" },
+  githubAccount: { feature: "github", action: "accountInfo", label: "GitHub 계정", style: ButtonStyle.Secondary },
 
   taskCreate: { feature: "task-create", action: "create", label: "태스크 생성", style: ButtonStyle.Primary },
   taskEdit: { feature: "task-edit", action: "edit", label: "태스크 수정", style: ButtonStyle.Secondary },

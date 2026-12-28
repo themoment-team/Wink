@@ -185,11 +185,24 @@ export interface GithubUser {
   login: string;
 }
 
+/** 사용자 토큰으로 GitHub REST API GET 요청. 토큰은 메모리에서만 쓰고 저장·로그에 남기지 않는다 */
+async function githubUserGet<T>(token: string, path: string): Promise<T> {
+  const response = await fetch(`https://api.github.com${path}`, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    },
+  });
+  if (!response.ok) throw new Error(`GitHub 요청 실패: GET ${path.split("?")[0]} (status=${response.status})`);
+  return (await response.json()) as T;
+}
+
 /**
- * 콜백의 code를 사용자 토큰으로 바꾸고, 사용자 정보와 그 사용자가 접근할 수 있는 이 앱의 설치 ID 목록을 반환한다.
- * 토큰은 확인에만 쓰고 저장하지 않는다.
+ * 콜백의 code를 사용자 토큰으로 바꾸고, 사용자 정보와 그 사용자가 접근할 수 있는 이 앱의 설치 ID 목록,
+ * 그리고 이후 저장소 범위 확인에 쓸 사용자 토큰을 반환한다. 토큰은 호출한 쪽에서 즉시 쓰고 저장하지 않는다.
  */
-export async function verifyUserInstallations(code: string): Promise<{ user: GithubUser; installationIds: Set<bigint> }> {
+export async function verifyUserInstallations(code: string): Promise<{ user: GithubUser; installationIds: Set<bigint>; token: string }> {
   const { GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET } = config;
   if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
     throw new Error(".env에 GITHUB_CLIENT_ID와 GITHUB_CLIENT_SECRET을 설정해 주세요.");
@@ -207,28 +220,35 @@ export async function verifyUserInstallations(code: string): Promise<{ user: Git
   }
 
   const token = tokenBody.access_token;
-  /** 사용자 토큰으로 GitHub REST API GET 요청 */
-  async function getAsUser<T>(path: string): Promise<T> {
-    const response = await fetch(`https://api.github.com${path}`, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "X-GitHub-Api-Version": GITHUB_API_VERSION,
-      },
-    });
-    if (!response.ok) throw new Error(`GitHub 요청 실패: GET ${path.split("?")[0]} (status=${response.status})`);
-    return (await response.json()) as T;
-  }
-
-  const me = await getAsUser<{ id: number; login: string }>("/user");
+  const me = await githubUserGet<{ id: number; login: string }>(token, "/user");
   const installationIds = new Set<bigint>();
   const perPage = 100;
   for (let page = 1; ; page++) {
-    const data = await getAsUser<{ installations: { id: number }[] }>(`/user/installations?per_page=${perPage}&page=${page}`);
+    const data = await githubUserGet<{ installations: { id: number }[] }>(token, `/user/installations?per_page=${perPage}&page=${page}`);
     for (const installation of data.installations) installationIds.add(toBigIntId(String(installation.id)));
     if (data.installations.length < perPage) break;
   }
-  return { user: { id: toBigIntId(String(me.id)), login: me.login }, installationIds };
+  return { user: { id: toBigIntId(String(me.id)), login: me.login }, installationIds, token };
+}
+
+/**
+ * 로그인한 사용자가 이 설치에서 **실제로 접근할 수 있는** 저장소 목록("owner/repo")을 반환한다.
+ * 설치 권한이 아니라 사용자 권한으로 조회하므로, 그 설치에 포함돼 있어도
+ * 사용자가 볼 수 없는 비공개 저장소는 빠진다. 토큰은 저장하지 않는다.
+ */
+export async function listUserRepos(token: string, installationId: bigint): Promise<string[]> {
+  const id = toOctokitId(installationId);
+  const perPage = 100;
+  const repos = new Set<string>();
+  for (let page = 1; ; page++) {
+    const data = await githubUserGet<{ repositories: { full_name: string }[] }>(
+      token,
+      `/user/installations/${id}/repositories?per_page=${perPage}&page=${page}`,
+    );
+    for (const repo of data.repositories) repos.add(repo.full_name);
+    if (data.repositories.length < perPage) break;
+  }
+  return [...repos];
 }
 
 export type InstallationOctokit = Awaited<ReturnType<App["getInstallationOctokit"]>>;
@@ -250,23 +270,8 @@ export async function getInstallationOctokit(installationId: bigint): Promise<In
   return octokit;
 }
 
-/**
- * 앱이 설치된 저장소의 full_name 목록("owner/repo")을 반환한다.
- * maxPages를 주면 그 페이지(100개씩)까지만 받는다. 저장소가 있는지 확인할 때는 주지 않는다.
- */
-export async function listRepos(installationId: bigint, { maxPages = Infinity }: { maxPages?: number } = {}): Promise<string[]> {
-  const octokit = await getInstallationOctokit(installationId);
-  const perPage = 100;
-  // 페이지를 넘기는 중에 저장소가 바뀌면 같은 저장소가 두 번 올 수 있어 Set으로 모은다
-  const repos = new Set<string>();
-  for (let page = 1; page <= maxPages; page++) {
-    const { data } = await octokit.request("GET /installation/repositories", { per_page: perPage, page });
-    for (const repo of data.repositories) repos.add(repo.full_name);
-    // total_count는 페이지를 넘기는 중에 바뀔 수 있으므로 마지막 페이지(100개 미만)로만 끝을 판단한다
-    if (data.repositories.length < perPage) break;
-  }
-  return [...repos];
-}
+// 저장소 목록은 설치 권한(GET /installation/repositories)이 아니라 사용자 권한(listUserRepos)으로만
+// 조회한다. 설치 권한으로 조회하면 로그인한 본인이 접근할 수 없는 저장소까지 노출되기 때문이다.
 
 /** GitHub 이슈 제목 최대 길이 */
 export const ISSUE_TITLE_MAX_LENGTH = 256;

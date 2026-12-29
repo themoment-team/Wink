@@ -1,6 +1,7 @@
 # 서버 배포 (Docker)
 
 리눅스 서버(Ubuntu 기준)에 Docker로 Wink를 올리는 방법입니다.
+현재 운영 서버의 자동 배포는 [8번](#8-자동-배포-systemd로-운영-중인-서버)을 보세요.
 컨테이너가 시작될 때 `prisma migrate deploy`로 DB 마이그레이션을 먼저 적용하고 봇을 실행합니다.
 
 ## 1. 서버 준비 (처음 한 번)
@@ -132,3 +133,52 @@ sudo systemctl reload caddy
 
 - 방화벽(보안 그룹)에서 80, 443 포트를 열어야 인증서가 발급됩니다.
 - 콜백 주소 예: `https://wink.example.com/notion/callback`, `https://wink.example.com/github/setup`
+
+## 8. 자동 배포 (systemd로 운영 중인 서버)
+
+지금 운영 서버는 Docker가 아니라 systemd 서비스(`wink`)로 봇을 실행합니다. 1~4번의 Docker 방식과 **동시에 쓰지 마세요.** 봇이 두 개 떠서 버튼이 두 번 처리됩니다.
+
+- **CI**: PR과 `main` 푸시마다 GitHub Actions(`.github/workflows/ci.yml`)가 빌드를 검사합니다.
+- **CD**: 서버의 cron이 2분마다 `deploy/deploy.sh`를 실행해 `main`의 새 커밋을 배포합니다. 서버가 직접 가져오므로 GitHub에 서버 접속 키를 저장하지 않습니다.
+
+| `~/wink/` 아래 | 내용 |
+|---|---|
+| `app` | 실행 중인 코드와 `.env` |
+| `app.prev` | 직전 버전 |
+| `repo` | 배포용 git 저장소 (직접 고치지 않기) |
+| `data/wink.db` | DB |
+| `backups/deploy` | 배포 직전 DB 백업 (최근 5개) |
+| `deployed` / `deploy.failed` | 마지막으로 배포한 / 실패한 커밋 |
+| `deploy.log` | 배포 로그 |
+
+배포 순서는 이렇습니다. 빌드는 봇을 켜 둔 채로 하고, 백업과 교체를 하는 동안만 잠깐 멈춥니다.
+
+1. `app.next`에서 새 버전을 빌드합니다. 실패하면 실행 중인 봇은 그대로 둡니다.
+2. 봇을 멈추고 DB를 백업한 뒤 코드를 교체하고 다시 시작합니다. 마이그레이션은 시작할 때 적용됩니다.
+3. `/health`와 디스코드 로그인을 확인합니다. 정상이 아니면 이전 코드와 DB로 되돌립니다.
+
+봇 코드가 바뀌지 않은 커밋(문서 등)은 재시작하지 않습니다.
+
+### 처음 한 번 설정
+
+```bash
+git clone https://github.com/themoment-team/Wink.git ~/wink/repo
+bash ~/wink/repo/deploy/deploy.sh   # 첫 배포를 직접 실행해 확인
+crontab -e                          # 아래 한 줄 추가
+```
+
+```cron
+*/2 * * * * /bin/bash $HOME/wink/repo/deploy/deploy.sh >> $HOME/wink/deploy.log 2>&1
+```
+
+### 자주 쓰는 명령
+
+```bash
+tail -f ~/wink/deploy.log                      # 배포 로그
+sudo journalctl -u wink -n 50                  # 봇 로그
+bash ~/wink/repo/deploy/deploy.sh --retry      # 실패한 커밋 다시 배포
+```
+
+- 되돌리려면 문제가 된 PR을 GitHub에서 Revert해 `main`에 머지합니다. 이미 적용된 DB 마이그레이션은 되돌아가지 않습니다.
+- 새 환경변수가 필요한 PR은 머지하기 **전에** 서버의 `~/wink/app/.env`에 값을 넣어 두세요.
+- 자동 배포를 잠시 끄려면 `crontab -e`에서 해당 줄 앞에 `#`을 붙입니다.

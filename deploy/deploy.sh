@@ -14,7 +14,7 @@ NEXT="$BASE/app.next"
 PREV="$BASE/app.prev"
 DB="$BASE/data/wink.db"
 BACKUPS="$BASE/backups/deploy"
-READY_TRIES="${READY_TRIES:-45}" # 2초 간격
+READY_TRIES="${READY_TRIES:-60}" # 2초 간격, 최소 2분
 export PATH="$BASE/node/bin:$PATH"
 
 # 이 경로가 바뀌었을 때만 봇을 재시작한다 (문서·하네스 변경은 건너뜀)
@@ -28,12 +28,29 @@ fail() {
   exit 1
 }
 
+# 봇을 멈추기 전에 필요한 것이 모두 있는지 확인한다
+preflight() {
+  local path
+  for path in "$APP/.env" "$DB" "$BASE/node/bin"; do
+    if [ ! -e "$path" ]; then
+      log "배포할 수 없습니다. 없는 파일: $path (docs/deploy.md 8번 참고)"
+      return 1
+    fi
+  done
+  if ! sudo -n systemctl cat wink > /dev/null 2>&1; then
+    log "배포할 수 없습니다. wink 서비스와 비밀번호 없는 sudo 권한을 확인하세요 (docs/deploy.md 8번 참고)"
+    return 1
+  fi
+}
+
 # /health 응답과 디스코드 로그인을 모두 확인한다
+# (마이그레이션은 systemctl start가 끝나기 전에 실행되므로 이 대기 시간에 들어가지 않는다)
 wait_ready() {
-  local since="$1" i
+  local since="$1" i port
+  port=$(sed -n 's/^PORT=//p' "$APP/.env" | tail -n 1 | tr -cd '0-9')
   for ((i = 0; i < READY_TRIES; i++)); do
     # grep -q는 먼저 끝나면서 pipefail에 걸릴 수 있어 쓰지 않는다
-    if curl -fs -m 3 -o /dev/null http://127.0.0.1:3000/health &&
+    if curl -fs -m 3 -o /dev/null "http://127.0.0.1:${port:-3000}/health" &&
       sudo journalctl -u wink --since "@$since" -o cat --no-pager | grep "로그인 완료" > /dev/null; then
       return 0
     fi
@@ -75,7 +92,8 @@ rollback() {
   fi
 }
 
-# 실행 중에 이 파일이 새 버전으로 바뀌어도 안전하도록 전체를 함수로 감싼다
+# 실행 중에 이 파일이 새 버전으로 바뀌어도 안전하도록 전체를 함수로 감싸고,
+# 끝난 뒤 파일을 더 읽지 않도록 마지막 줄에서 바로 exit 한다
 main() {
   exec 9> "$BASE/deploy.lock"
   flock -n 9 || exit 0
@@ -94,6 +112,8 @@ main() {
     log "봇 코드 변경 없음, 재시작 생략 (${new:0:7})"
     exit 0
   fi
+
+  preflight || exit 1
 
   log "배포 시작: ${old:0:7} → ${new:0:7}"
   build_next || fail "빌드 실패, 실행 중인 봇은 그대로입니다"
@@ -116,7 +136,8 @@ main() {
     wait_ready "$since"; then
     echo "$new" > "$BASE/deployed"
     rm -f "$BASE/deploy.failed"
-    ls -1t "$BACKUPS"/*.db | tail -n +6 | xargs -r rm -- # 최근 5개만 남긴다
+    # 최근 5개만 남긴다. cp -p는 수정 시각을 유지하므로 파일 이름의 시각으로 정렬한다
+    printf '%s\n' "$BACKUPS"/*.db | sort | head -n -5 | xargs -r rm --
     log "배포 완료 (${new:0:7})"
   else
     rollback
@@ -124,4 +145,4 @@ main() {
   fi
 }
 
-main "$@"
+main "$@"; exit

@@ -63,12 +63,25 @@ const orderedStatusOptions = decisionOptions.map(({ name, color, group }, index)
 const decisionProperty = {
   status: { options: orderedStatusOptions },
 } satisfies PropertyConfigurationRequest;
+const decisionPropertyName = "선택";
 const decisionGuide = [
   "논의가 되지 않은 테스크입니다.",
   "확정만 되고, 아무런 작업이 진행되지 않은 테스크입니다. 빠르게 담당자 배정 및 일정을 정해주세요.",
-  "논의를 마치고 깃허브에 세부 사항을 포함하여 이슈가 만들어진 테스크입니다.",
-  "깃허브 리포지토리가 존재하지 않아(ex. DG 디자인) 이슈 없이 진행중인 테스크입니다.",
+  "담당자와 마감일이 정해져 깃허브 이슈가 만들어진 테스크입니다.",
+  "이슈에 PR이 연결되어 개발이 진행 중인 테스크입니다.",
 ];
+
+/** 선택(진행 상태) 옵션의 순번. decisionOptions의 순서와 같다 */
+export const decisionStep = { undecided: 0, decided: 1, issued: 2, inProgress: 3, rejected: 4, done: 5 } as const;
+
+/** 보드의 상태 이름을 decisionStep 순번으로 바꾼다. 번호가 붙은 이름과 예전 보드의 번호 없는 이름을 모두 인식하고, 모르면 -1 */
+export function decisionIndex(name: string): number {
+  return decisionOptions.findIndex((option, index) => name === option.name || name === orderedStatusOptions[index]?.name);
+}
+
+/** 자동 동기화에 쓰는 속성. 기존 보드에 없으면 동기화할 때 추가한다 */
+export const duePropertyName = "마감일";
+export const issuePropertyName = "GitHub 이슈";
 export const teamProperty = "필요 전공";
 const teamOptions = [
   { name: "디자인", color: "purple" },
@@ -108,6 +121,81 @@ function rawPageTitle(page: Page) {
 
 function pageTitle(page: Page) {
   return rawPageTitle(page) || "제목 없음";
+}
+
+type Properties = DataSourceObjectResponse["properties"];
+
+export interface SyncBoard {
+  /** 선택(진행 상태) 속성. 상태·선택 형식이 아니면 null */
+  decision: { name: string; type: "status" | "select"; options: string[] } | null;
+  /** 담당자로 보는 사람 속성 이름들 */
+  people: string[];
+  /** 날짜 형식의 마감일 속성 이름 (없으면 null) */
+  due: string | null;
+  /** URL 형식의 GitHub 이슈 속성 이름 (없으면 null) */
+  issue: string | null;
+}
+
+export interface SyncTask {
+  id: string;
+  title: string;
+  rawTitle: string;
+  teams: string[];
+  people: { property: string; name: string }[];
+  due: string | null;
+  /** 지금 상태 옵션 이름 (비어 있으면 null) */
+  decision: string | null;
+  url: string;
+  inTrash: boolean;
+}
+
+type SyncPage = {
+  id: string;
+  url?: string;
+  in_trash?: boolean;
+  properties: Record<string, {
+    type: string;
+    title?: { plain_text: string }[];
+    multi_select?: { name: string }[];
+    people?: { name?: string | null }[];
+    date?: { start: string } | null;
+    status?: { name: string } | null;
+    select?: { name: string } | null;
+  }>;
+};
+
+function decisionConfig(properties: Properties): SyncBoard["decision"] {
+  const property = properties[decisionPropertyName];
+  if (property?.type === "status") {
+    return { name: decisionPropertyName, type: "status", options: property.status.options.map(({ name }) => name) };
+  }
+  if (property?.type === "select") {
+    return { name: decisionPropertyName, type: "select", options: property.select.options.map(({ name }) => name) };
+  }
+  return null;
+}
+
+/** 보드에 해당 단계의 옵션이 있으면 페이지 속성 값을, 없으면 undefined를 반환한다 */
+function decisionValue(decision: NonNullable<SyncBoard["decision"]>, step: number) {
+  const option = decision.options.find((name) => decisionIndex(name) === step);
+  return option === undefined ? undefined : { [decision.name]: { [decision.type]: { name: option } } };
+}
+
+function toSyncTask(page: SyncPage, board: SyncBoard): SyncTask {
+  const properties = page.properties;
+  const decision = board.decision ? properties[board.decision.name] : undefined;
+  return {
+    id: page.id,
+    title: pageTitle(page),
+    rawTitle: rawPageTitle(page),
+    teams: properties[teamProperty]?.multi_select?.map(({ name }) => name) ?? [],
+    people: board.people.flatMap((property) =>
+      (properties[property]?.people ?? []).map((person) => ({ property, name: person.name || "이름 없음" }))),
+    due: board.due ? properties[board.due]?.date?.start ?? null : null,
+    decision: decision?.status?.name ?? decision?.select?.name ?? null,
+    url: page.url ?? `https://www.notion.so/${page.id.replaceAll("-", "")}`,
+    inTrash: page.in_trash === true,
+  };
 }
 
 export class NotionClient {
@@ -198,11 +286,14 @@ export class NotionClient {
     const properties = await this.taskProperties(token, dataSourceId);
     const titleProperty = this.taskTitleProperty(properties);
     const teamsSaved = teams.length > 0 && properties[teamProperty]?.type === "multi_select";
+    // 새 태스크는 '결정 전' 상태로 둔다 (보드에 그 옵션이 없으면 노션 기본값을 따른다)
+    const decision = decisionConfig(properties);
     await this.request("/pages", `Bearer ${token}`, {
       parent: { type: "data_source_id", data_source_id: dataSourceId },
       properties: {
         [titleProperty]: { title: [text(title)] },
         ...(teamsSaved ? { [teamProperty]: { multi_select: teams.map((name) => ({ name })) } } : {}),
+        ...(decision ? decisionValue(decision, decisionStep.undecided) : {}),
       },
     });
     return { teamsSaved };
@@ -238,6 +329,71 @@ export class NotionClient {
     const titleProperty = Object.entries(properties).find(([, property]) => property.type === "title");
     if (!titleProperty) throw new MissingTaskTitlePropertyError();
     return titleProperty[0];
+  }
+
+  /**
+   * 자동 동기화에 필요한 속성을 확인하고, 기존 보드에 마감일·GitHub 이슈 속성이 없으면 추가한다.
+   * 같은 이름의 속성이 다른 형식이면 덮어쓰지 않고 null로 둔다.
+   */
+  async syncBoard(token: string, dataSourceId: string): Promise<SyncBoard> {
+    let properties = await this.taskProperties(token, dataSourceId);
+    const missing = {
+      ...(properties[duePropertyName] ? {} : { [duePropertyName]: { date: {} } }),
+      ...(properties[issuePropertyName] ? {} : { [issuePropertyName]: { url: {} } }),
+    };
+    if (Object.keys(missing).length) {
+      const updated = await this.request<Pick<DataSourceObjectResponse, "properties">>(
+        `/data_sources/${dataSourceId}`, `Bearer ${token}`, { properties: missing }, "PATCH",
+      );
+      properties = updated.properties;
+    }
+    return {
+      decision: decisionConfig(properties),
+      people: Object.entries(properties).filter(([, property]) => property.type === "people").map(([name]) => name),
+      due: properties[duePropertyName]?.type === "date" ? duePropertyName : null,
+      issue: properties[issuePropertyName]?.type === "url" ? issuePropertyName : null,
+    };
+  }
+
+  /** 담당자(사람 속성 중 하나 이상)와 마감일이 모두 채워지고 GitHub 이슈 칸이 빈 태스크. 최대 maxPages × 100개 */
+  async tasksReadyForIssue(token: string, dataSourceId: string, board: SyncBoard, maxPages = 5): Promise<SyncTask[]> {
+    if (!board.due || !board.issue || board.people.length === 0) return [];
+    const filter = {
+      and: [
+        { property: board.due, date: { is_not_empty: true } },
+        { property: board.issue, url: { is_empty: true } },
+        { or: board.people.map((property) => ({ property, people: { is_not_empty: true } })) },
+      ],
+    };
+    const tasks: SyncTask[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < maxPages; page++) {
+      const result: { results: SyncPage[]; next_cursor: string | null } = await this.request(
+        `/data_sources/${dataSourceId}/query`, `Bearer ${token}`,
+        { filter, page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) },
+      );
+      tasks.push(...result.results.map((item) => toSyncTask(item, board)));
+      cursor = result.next_cursor;
+      if (!cursor) break;
+    }
+    return tasks;
+  }
+
+  async syncTask(token: string, pageId: string, board: SyncBoard): Promise<SyncTask> {
+    return toSyncTask(await this.request<SyncPage>(`/pages/${pageId}`, `Bearer ${token}`), board);
+  }
+
+  /** 상태를 해당 단계로 바꾸고, issueUrl을 넘기면 GitHub 이슈 칸도 채운다. 보드에 그 단계 옵션이 없으면 상태는 그대로 둔다 */
+  async updateTaskProgress(token: string, pageId: string, board: SyncBoard, step: number, issueUrl?: string) {
+    const decision = board.decision ? decisionValue(board.decision, step) : undefined;
+    const properties = {
+      ...decision,
+      ...(issueUrl !== undefined && board.issue ? { [board.issue]: { url: issueUrl } } : {}),
+    };
+    if (Object.keys(properties).length) {
+      await this.request(`/pages/${pageId}`, `Bearer ${token}`, { properties }, "PATCH");
+    }
+    return { decisionSaved: decision !== undefined };
   }
 
   async deleteTask(token: string, pageId: string): Promise<void> {
@@ -292,8 +448,10 @@ export class NotionClient {
           [templateTitle]: { title: {} },
           "프론트 담당자": { people: {} },
           "백 담당자": { people: {} },
-          "선택": decisionProperty,
+          [decisionPropertyName]: decisionProperty,
           [teamProperty]: { multi_select: { options: teamOptions } },
+          [duePropertyName]: { date: {} },
+          [issuePropertyName]: { url: {} },
         },
       },
     });
@@ -350,7 +508,7 @@ export class NotionClient {
     const source = await this.request<Pick<DataSourceObjectResponse, "properties">>(
       `/data_sources/${dataSourceId}`, auth,
     );
-    const decision = source.properties["선택"];
+    const decision = source.properties[decisionPropertyName];
     const teamId = source.properties[teamProperty]?.id;
     if (!decision || !teamId || (decision.type !== "status" && decision.type !== "select")) {
       throw new Error("Notion 보드의 테스크 속성을 확인할 수 없습니다.");

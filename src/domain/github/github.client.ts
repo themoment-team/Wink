@@ -363,6 +363,12 @@ export function closingIssueNumbers(body: string | null | undefined, fullName: s
   return numbers;
 }
 
+/** 저장소별 PR 본문 스캔 결과. checkedUntil은 지금까지 본 PR 중 가장 최근 updated_at */
+const pullScans = new Map<string, {
+  checkedUntil: string | null;
+  pulls: Map<number, { issues: Set<number>; pull: LinkedPull }>;
+}>();
+
 /**
  * 이슈마다 연결된 PR을 찾는다.
  * - PR 본문의 닫기 키워드: GitHub는 기본 브랜치로 향하는 PR의 키워드만 연결해 주므로, develop으로 향하는 PR도
@@ -380,19 +386,31 @@ export async function findLinkedPulls(
   const { owner, repo } = splitFullName(fullName);
   const octokit = await getInstallationOctokit(installationId);
 
-  // 최근 수정 순으로 최대 300개. 오래 방치된 PR은 아래 GraphQL(수동 연결·기본 브랜치)로만 잡힌다
-  for (let page = 1; page <= 3; page++) {
+  // PR 본문 스캔은 저장소별로 메모리에 쌓아 두고, 지난 확인 이후 수정된 PR만 다시 받는다 (보통 요청 1번).
+  // 봇을 재시작하면 처음 한 번은 최근 수정 순으로 최대 300개를 받는다. 그보다 오래 방치된 PR은
+  // 아래 GraphQL(수동 연결·기본 브랜치)로만 잡힌다.
+  const scanKey = `${installationId}:${fullName.toLowerCase()}`;
+  const scan = pullScans.get(scanKey) ?? { checkedUntil: null, pulls: new Map() };
+  let newest = scan.checkedUntil;
+  pages: for (let page = 1; page <= 3; page++) {
     const { data } = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
       owner, repo, state: "all", sort: "updated", direction: "desc", per_page: 100, page,
     });
     for (const pull of data) {
-      for (const number of closingIssueNumbers(pull.body, fullName)) {
-        result.get(number)?.set(pull.number, {
-          number: pull.number, base: pull.base.ref, merged: pull.merged_at !== null, open: pull.state === "open",
-        });
-      }
+      // ISO 8601 UTC 문자열이라 문자열 비교로 시각을 비교할 수 있다
+      if (scan.checkedUntil && pull.updated_at < scan.checkedUntil) break pages;
+      if (!newest || pull.updated_at > newest) newest = pull.updated_at;
+      scan.pulls.set(pull.number, {
+        issues: closingIssueNumbers(pull.body, fullName),
+        pull: { number: pull.number, base: pull.base.ref, merged: pull.merged_at !== null, open: pull.state === "open" },
+      });
     }
     if (data.length < 100) break;
+  }
+  scan.checkedUntil = newest;
+  pullScans.set(scanKey, scan);
+  for (const { issues, pull } of scan.pulls.values()) {
+    for (const number of issues) result.get(number)?.set(pull.number, pull);
   }
 
   // 한 번에 묻는 이슈 수를 제한해 GraphQL 요청 크기를 줄인다

@@ -22,9 +22,17 @@ APP_PATHS=(src prisma prisma7.config.ts assets package.json package-lock.json ts
 
 log() { echo "$(date '+%F %T') $*"; }
 
-# 앱 디렉터리는 배포마다 교체되므로 상대 DATABASE_URL을 그대로 복사하면
-# 재시작·배포 때마다 새 SQLite 파일을 열어 연결 설정이 사라진 것처럼 보인다.
-# 운영 DB는 앱과 분리된 고정 경로를 사용한다.
+database_path() {
+  local env="$1" database_url path
+  database_url=$(sed -n 's/^DATABASE_URL=//p' "$env" | tail -n 1)
+  if [[ "$database_url" == file:/* ]]; then
+    printf '%s\n' "${database_url#file:}"
+    return
+  fi
+  path="${database_url#file:}"
+  (cd "$APP" && realpath -m -- "$path")
+}
+
 prepare_env() {
   local env="$1" database_url
   database_url=$(sed -n 's/^DATABASE_URL=//p' "$env" | tail -n 1)
@@ -32,12 +40,23 @@ prepare_env() {
     [[ "$database_url" == file:./* ]] ||
     [[ "$database_url" == file:../* ]] ||
     [[ "$database_url" != file:/* ]]; then
-    if grep -q '^DATABASE_URL=' "$env"; then
-      sed -i "s|^DATABASE_URL=.*|DATABASE_URL=file:$DB|" "$env"
-    else
-      printf '\nDATABASE_URL=file:%s\n' "$DB" >> "$env"
-    fi
+    local temp
+    temp=$(mktemp)
+    { grep -v '^DATABASE_URL=' "$env" || true; printf 'DATABASE_URL=file:%s\n' "$DB"; } > "$temp"
+    mv -- "$temp" "$env"
+    log "상대 DATABASE_URL을 고정 경로로 변경했습니다: file:$DB"
   fi
+}
+
+migrate_legacy_database() {
+  if [ "$source_db" = "$DB" ] || [ ! -e "$source_db" ]; then return 0; fi
+  if [ -e "$DB" ]; then
+    log "배포를 중단합니다. 기존 DB와 고정 DB가 모두 있습니다: $source_db, $DB"
+    log "데이터 손실 방지를 위해 DB를 수동으로 확인한 뒤 다시 실행해 주세요"
+    return 1
+  fi
+  mkdir -p "$(dirname "$DB")" && cp -p "$source_db" "$DB"
+  log "기존 DB를 고정 경로로 이전했습니다: $source_db → $DB"
 }
 
 fail() {
@@ -49,7 +68,7 @@ fail() {
 # 봇을 멈추기 전에 필요한 것이 모두 있는지 확인한다
 preflight() {
   local path
-  for path in "$APP/.env" "$DB" "$BASE/node/bin"; do
+  for path in "$APP/.env" "$BASE/node/bin"; do
     if [ ! -e "$path" ]; then
       log "배포할 수 없습니다. 없는 파일: $path (docs/deploy.md 8번 참고)"
       return 1
@@ -133,6 +152,15 @@ main() {
 
   preflight || exit 1
 
+  database_url=$(sed -n 's/^DATABASE_URL=//p' "$APP/.env" | tail -n 1)
+  source_db=$(database_path "$APP/.env")
+  # 이미 앱 밖의 절대 경로를 쓰는 서버는 그 경로를 계속 운영 DB로 사용한다.
+  if [[ "$database_url" == file:/* ]]; then DB="$source_db"; fi
+  if [ ! -e "$source_db" ] && [ ! -e "$DB" ]; then
+    log "배포할 수 없습니다. DB가 없습니다: $source_db 또는 $DB"
+    exit 1
+  fi
+
   log "배포 시작: ${old:0:7} → ${new:0:7}"
   build_next || fail "빌드 실패, 실행 중인 봇은 그대로입니다"
 
@@ -144,6 +172,7 @@ main() {
   local since
   # 봇을 멈춘 뒤 복사해야 DB 사본이 깨지지 않는다
   if sudo systemctl stop wink &&
+    migrate_legacy_database &&
     cp -p "$DB" "$backup" &&
     cp -p "$APP/.env" "$NEXT/.env" &&
     prepare_env "$NEXT/.env" &&

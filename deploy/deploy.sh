@@ -22,6 +22,24 @@ APP_PATHS=(src prisma prisma7.config.ts assets package.json package-lock.json ts
 
 log() { echo "$(date '+%F %T') $*"; }
 
+# 앱 디렉터리는 배포마다 교체되므로 상대 DATABASE_URL을 그대로 복사하면
+# 재시작·배포 때마다 새 SQLite 파일을 열어 연결 설정이 사라진 것처럼 보인다.
+# 운영 DB는 앱과 분리된 고정 경로를 사용한다.
+prepare_env() {
+  local env="$1" database_url
+  database_url=$(sed -n 's/^DATABASE_URL=//p' "$env" | tail -n 1)
+  if [ -z "$database_url" ] ||
+    [[ "$database_url" == file:./* ]] ||
+    [[ "$database_url" == file:../* ]] ||
+    [[ "$database_url" != file:/* ]]; then
+    if grep -q '^DATABASE_URL=' "$env"; then
+      sed -i "s|^DATABASE_URL=.*|DATABASE_URL=file:$DB|" "$env"
+    else
+      printf '\nDATABASE_URL=file:%s\n' "$DB" >> "$env"
+    fi
+  fi
+}
+
 fail() {
   echo "$new" > "$BASE/deploy.failed"
   log "배포 실패 (${new:0:7}): $*"
@@ -128,6 +146,7 @@ main() {
   if sudo systemctl stop wink &&
     cp -p "$DB" "$backup" &&
     cp -p "$APP/.env" "$NEXT/.env" &&
+    prepare_env "$NEXT/.env" &&
     mv "$APP" "$PREV" &&
     mv "$NEXT" "$APP" &&
     since=$(date +%s) &&

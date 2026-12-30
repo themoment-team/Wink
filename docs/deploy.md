@@ -164,7 +164,7 @@ sudo systemctl reload caddy
 자동 배포는 봇이 이미 systemd로 실행 중인 서버에 붙입니다. 아래 항목이 없으면 스크립트가 봇을 건드리지 않고 멈춥니다.
 
 - `~/wink/node`: Node.js 24 (`~/wink/node/bin/node`)
-- `~/wink/app`: 빌드된 코드와 `.env`. `DATABASE_URL`과 `GITHUB_PRIVATE_KEY_PATH`는 절대 경로로 적습니다. (폴더가 배포 때마다 교체됨)
+- `~/wink/app`: 빌드된 코드와 `.env`. `GITHUB_PRIVATE_KEY_PATH`는 절대 경로로 적습니다. `DATABASE_URL`은 배포 스크립트가 항상 `~/wink/data/wink.db`로 고정합니다. (앱 폴더는 배포 때마다 교체됨)
 - `~/wink/data/wink.db`: DB
 - cron을 실행하는 사용자의 비밀번호 없는 `sudo` 권한 (`systemctl`, `journalctl`)
 - `/etc/systemd/system/wink.service`: `<사용자>`를 바꿔서 만든 뒤 `sudo systemctl daemon-reload && sudo systemctl enable --now wink`

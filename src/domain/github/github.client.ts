@@ -414,7 +414,12 @@ export async function findLinkedPulls(
       // (@octokit/graphql의 GraphqlResponseError. 직접 의존하지 않으려고 이름과 모양으로 구분한다)
       const partial = error instanceof Error && error.name === "GraphqlResponseError"
         ? (error as { data?: Data | null }).data : undefined;
-      if (!partial) throw error;
+      if (!partial) {
+        // 쿼리 전체가 실패해도 위에서 PR 본문으로 찾은 연결은 그대로 반영하도록 이 묶음만 건너뛴다
+        const status = (error as { status?: unknown }).status;
+        console.warn(`[github] 연결된 PR GraphQL 조회 실패 - 본문 키워드 결과만 사용 (${fullName}, ${typeof status === "number" ? `status=${status}` : error instanceof Error ? error.name : "unknown"})`);
+        continue;
+      }
       data = partial;
     }
     for (const number of chunk) {

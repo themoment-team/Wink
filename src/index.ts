@@ -23,6 +23,7 @@ import "./domain/github/index.js";
 import "./domain/task/index.js";
 import "./domain/issue/index.js";
 import { startAlertScheduler } from "./domain/alert/index.js";
+import { startTaskSyncScheduler } from "./domain/sync/index.js";
 // ─────────────────────────────────────────────
 
 const STATE_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
@@ -41,6 +42,7 @@ let client: Client | undefined;
 let cleanupTimer: NodeJS.Timeout | undefined;
 let stopping = false;
 let stopAlerts: (() => Promise<void>) | undefined;
+let stopTaskSync: (() => Promise<void>) | undefined;
 
 /** 종료 요청(Ctrl+C 등) 이후 시작 절차를 멈추기 위한 신호 */
 class StopRequested extends Error {}
@@ -79,6 +81,9 @@ async function closeAll(): Promise<void> {
   const stopAlertScheduler = stopAlerts;
   stopAlerts = undefined;
   if (stopAlertScheduler) await closeStep("알림 작업", stopAlertScheduler);
+  const stopSync = stopTaskSync;
+  stopTaskSync = undefined;
+  if (stopSync) await closeStep("태스크 동기화", stopSync);
   const discord = client;
   client = undefined;
   if (discord) await closeStep("디스코드 연결", () => discord.destroy());
@@ -129,6 +134,7 @@ async function main(): Promise<void> {
     })();
     // 알림 첫 검사는 시작 작업이 끝난 뒤에 한다
     if (!stopping) stopAlerts = startAlertScheduler(readyClient, startupTasks);
+    if (!stopping) stopTaskSync = startTaskSyncScheduler(startupTasks);
   });
 
   client.on(Events.GuildCreate, (guild) => {

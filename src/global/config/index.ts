@@ -35,6 +35,8 @@ export interface Config {
   GITHUB_CLIENT_ID: string | undefined;
   /** GitHub App Client secret (비밀값이므로 로그에 출력하지 않는다) */
   GITHUB_CLIENT_SECRET: string | undefined;
+  /** 연결된 PR이 이 브랜치에 머지되면 노션 태스크를 '완료'로 바꾼다 (기본 develop) */
+  TASK_DONE_BRANCH: string;
 }
 
 const REQUIRED_KEYS = ["DISCORD_TOKEN", "DATABASE_URL", "ENCRYPTION_KEY"] as const;
@@ -107,6 +109,11 @@ function loadConfig(): Config {
     fail("GITHUB_CLIENT_ID와 GITHUB_CLIENT_SECRET은 같이 설정하거나 같이 비워 두세요.");
   }
 
+  const taskDoneBranch = readEnv("TASK_DONE_BRANCH") ?? "develop";
+  if (!/^[\w./-]{1,255}$/.test(taskDoneBranch)) {
+    fail(`TASK_DONE_BRANCH가 올바른 브랜치 이름이 아닙니다: ${taskDoneBranch}`);
+  }
+
   return {
     DISCORD_TOKEN: readEnv("DISCORD_TOKEN")!,
     DATABASE_URL: readEnv("DATABASE_URL")!,
@@ -117,6 +124,7 @@ function loadConfig(): Config {
     GITHUB_PRIVATE_KEY: githubPrivateKey,
     GITHUB_CLIENT_ID: githubClientId,
     GITHUB_CLIENT_SECRET: githubClientSecret,
+    TASK_DONE_BRANCH: taskDoneBranch,
   };
 }
 

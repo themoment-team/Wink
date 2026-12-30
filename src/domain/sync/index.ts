@@ -82,50 +82,59 @@ function waitingForIssue(task: SyncTask): boolean {
 
 /** 3) 담당자·마감일이 정해진 태스크의 이슈를 만든다 */
 async function createIssues(project: Project, token: string, dataSourceId: string, board: SyncBoard): Promise<void> {
-  const installationId = project.githubInstallationId!;
-  const repo = project.githubRepo!;
   const tasks = await notion.tasksReadyForIssue(token, dataSourceId, board);
   let created = 0;
   for (const task of tasks) {
-    if (task.inTrash || !issueTitle(task)) continue;
-    const key = { projectId_notionPageId: { projectId: project.id, notionPageId: task.id } };
-    const existing = await prisma.taskIssueLink.findUnique({ where: key });
-    if (existing) {
-      // 이슈는 만들었는데 노션 기록이 실패했던 경우: 이슈 칸이 아직 비어 있으므로 다시 적는다
-      if (existing.issueNumber !== null && existing.githubRepo === repo && existing.status === "issued") {
-        const url = `https://github.com/${repo}/issues/${existing.issueNumber}`;
-        await notion.updateTaskProgress(token, task.id, board, decisionStep.issued, url);
-      }
-      continue;
-    }
-    if (!waitingForIssue(task)) continue;
     if (created >= MAX_ISSUES_PER_SCAN) break;
-
+    // 한 태스크의 실패(설치 정지·권한 부족·422 등)가 남은 태스크 처리를 막지 않도록 태스크마다 격리한다
     try {
-      await prisma.taskIssueLink.create({ data: { projectId: project.id, notionPageId: task.id, githubRepo: repo } });
+      if (await createIssueForTask(project, token, board, task)) created += 1;
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "P2002") continue; // 다른 작업이 먼저 만듦
-      throw error;
+      console.error(`[sync] 이슈 생성 실패 (project ${project.id}, page ${task.id}, ${errorSummary(error)})`);
     }
-
-    let issue;
-    try {
-      issue = await createIssue(installationId, repo, issueTitle(task), issueBody(task));
-    } catch (error) {
-      // GitHub가 거절했으면(상태 코드 있음) 이슈가 없으므로 다음 검사에서 다시 시도한다.
-      // 시간 초과처럼 결과를 모르면 중복을 막으려고 'creating'으로 남기고 운영자가 확인하게 한다.
-      const status = (error as { status?: unknown }).status;
-      if (typeof status === "number") await prisma.taskIssueLink.delete({ where: key });
-      else console.error(`[sync] 이슈 생성 결과 불명 - task_issue_link 확인 필요 (project ${project.id}, page ${task.id})`);
-      throw error;
-    }
-    created += 1;
-    await prisma.taskIssueLink.update({ where: key, data: { issueNumber: BigInt(issue.number), status: "issued" } });
-    console.log(`[sync] 이슈 생성 (project ${project.id}, ${repo}#${issue.number}, page ${task.id})`);
-    await notion.updateTaskProgress(token, task.id, board, decisionStep.issued, issue.url);
   }
 }
 
+/** 태스크 하나의 이슈를 만든다. 새로 만들었으면 true */
+async function createIssueForTask(project: Project, token: string, board: SyncBoard, task: SyncTask): Promise<boolean> {
+  const installationId = project.githubInstallationId!;
+  const repo = project.githubRepo!;
+  if (task.inTrash || !issueTitle(task)) return false;
+  const key = { projectId_notionPageId: { projectId: project.id, notionPageId: task.id } };
+  const existing = await prisma.taskIssueLink.findUnique({ where: key });
+  if (existing) {
+    // 이슈는 만들었는데 노션 기록이 실패했던 경우: 이슈 칸이 아직 비어 있으므로 다시 적는다
+    if (existing.issueNumber !== null && existing.githubRepo === repo && existing.status === "issued") {
+      const url = `https://github.com/${repo}/issues/${existing.issueNumber}`;
+      await notion.updateTaskProgress(token, task.id, board, decisionStep.issued, url);
+    }
+    return false;
+  }
+  if (!waitingForIssue(task)) return false;
+
+  try {
+    await prisma.taskIssueLink.create({ data: { projectId: project.id, notionPageId: task.id, githubRepo: repo } });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "P2002") return false; // 다른 작업이 먼저 만듦
+    throw error;
+  }
+
+  let issue;
+  try {
+    issue = await createIssue(installationId, repo, issueTitle(task), issueBody(task));
+  } catch (error) {
+    // GitHub가 거절했으면(상태 코드 있음) 이슈가 없으므로 다음 검사에서 다시 시도한다.
+    // 시간 초과처럼 결과를 모르면 중복을 막으려고 'creating'으로 남기고 운영자가 확인하게 한다.
+    const status = (error as { status?: unknown }).status;
+    if (typeof status === "number") await prisma.taskIssueLink.delete({ where: key });
+    else console.error(`[sync] 이슈 생성 결과 불명 - task_issue_link 확인 필요 (project ${project.id}, page ${task.id})`);
+    throw error;
+  }
+  await prisma.taskIssueLink.update({ where: key, data: { issueNumber: BigInt(issue.number), status: "issued" } });
+  console.log(`[sync] 이슈 생성 (project ${project.id}, ${repo}#${issue.number}, page ${task.id})`);
+  await notion.updateTaskProgress(token, task.id, board, decisionStep.issued, issue.url);
+  return true;
+}
 function targetStatus(pulls: LinkedPull[]): "in_progress" | "done" | null {
   if (pulls.some((pull) => pull.merged && pull.base === config.TASK_DONE_BRANCH)) return "done";
   // 닫기만 하고 머지하지 않은 PR은 진행 중으로 보지 않는다

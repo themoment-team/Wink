@@ -16,11 +16,71 @@ DB="$BASE/data/wink.db"
 BACKUPS="$BASE/backups/deploy"
 READY_TRIES="${READY_TRIES:-60}" # 2초 간격, 최소 2분
 export PATH="$BASE/node/bin:$PATH"
+legacy_database_created=0
 
 # 이 경로가 바뀌었을 때만 봇을 재시작한다 (문서·하네스 변경은 건너뜀)
 APP_PATHS=(src prisma prisma7.config.ts assets package.json package-lock.json tsconfig.json)
 
 log() { echo "$(date '+%F %T') $*"; }
+
+read_database_url() {
+  local env="$1" value
+  value=$(sed -n 's/^DATABASE_URL=//p' "$env" | tail -n 1)
+  value="${value#\"}"
+  value="${value%\"}"
+  value="${value#'}"
+  value="${value%'}"
+  printf '%s\n' "$value"
+}
+
+database_path() {
+  local env="$1" database_url path
+  database_url=$(read_database_url "$env")
+  if [ -z "$database_url" ]; then
+    printf '%s\n' "$DB"
+    return
+  fi
+  if [[ "$database_url" == file:/* ]]; then
+    realpath -m -- "${database_url#file:}"
+    return
+  fi
+  path="${database_url#file:}"
+  (cd "$APP" && realpath -m -- "$path")
+}
+
+prepare_env() {
+  local env="$1" database_url
+  database_url=$(read_database_url "$env")
+  if [ -z "$database_url" ] ||
+    [[ "$database_url" == file:./* ]] ||
+    [[ "$database_url" == file:../* ]] ||
+    [[ "$database_url" != file:/* ]]; then
+    local temp
+    temp=$(mktemp)
+    { grep -v '^DATABASE_URL=' "$env" || true; printf 'DATABASE_URL=file:%s\n' "$DB"; } > "$temp"
+    mv -- "$temp" "$env"
+    log "상대 DATABASE_URL을 고정 경로로 변경했습니다: file:$DB"
+  fi
+}
+
+migrate_legacy_database() {
+  if [ "$source_db" = "$DB" ] || [ ! -e "$source_db" ]; then return 0; fi
+  if [ -e "$DB" ]; then
+    log "배포를 중단합니다. 기존 DB와 고정 DB가 모두 있습니다: $source_db, $DB"
+    log "데이터 손실 방지를 위해 DB를 수동으로 확인한 뒤 다시 실행해 주세요"
+    return 1
+  fi
+  local temp="$DB.tmp.$$"
+  if mkdir -p "$(dirname "$DB")" &&
+    cp -p "$source_db" "$temp" &&
+    mv -- "$temp" "$DB"; then
+    legacy_database_created=1
+    log "기존 DB를 고정 경로로 이전했습니다: $source_db → $DB"
+  else
+    rm -f -- "$temp"
+    return 1
+  fi
+}
 
 fail() {
   echo "$new" > "$BASE/deploy.failed"
@@ -31,7 +91,7 @@ fail() {
 # 봇을 멈추기 전에 필요한 것이 모두 있는지 확인한다
 preflight() {
   local path
-  for path in "$APP/.env" "$DB" "$BASE/node/bin"; do
+  for path in "$APP/.env" "$BASE/node/bin"; do
     if [ ! -e "$path" ]; then
       log "배포할 수 없습니다. 없는 파일: $path (docs/deploy.md 8번 참고)"
       return 1
@@ -82,6 +142,10 @@ rollback() {
     rm -f "$DB-journal" "$DB-wal" "$DB-shm"
     cp -p "$backup" "$DB" || log "DB 복구 실패. 백업: $backup"
   fi
+  if [ "$legacy_database_created" = 1 ]; then
+    rm -f -- "$DB" "$DB.tmp.$$"
+    legacy_database_created=0
+  fi
   local since
   since=$(date +%s)
   sudo systemctl start wink || true
@@ -115,6 +179,20 @@ main() {
 
   preflight || exit 1
 
+  database_url=$(read_database_url "$APP/.env")
+  source_db=$(database_path "$APP/.env")
+  app_path=$(realpath -m -- "$APP")
+  # 앱 폴더 안의 DB는 앱 교체 때 사라지므로 고정 경로로 이전한다.
+  # 앱 밖의 절대 경로는 기존 경로를 계속 운영 DB로 사용한다.
+  if [ -n "$database_url" ] &&
+    [[ "$source_db" != "$app_path" && "$source_db" != "$app_path/"* ]]; then
+    DB="$source_db"
+  fi
+  if [ ! -e "$source_db" ]; then
+    log "배포할 수 없습니다. DB가 없습니다: $source_db"
+    exit 1
+  fi
+
   log "배포 시작: ${old:0:7} → ${new:0:7}"
   build_next || fail "빌드 실패, 실행 중인 봇은 그대로입니다"
 
@@ -126,8 +204,10 @@ main() {
   local since
   # 봇을 멈춘 뒤 복사해야 DB 사본이 깨지지 않는다
   if sudo systemctl stop wink &&
+    migrate_legacy_database &&
     cp -p "$DB" "$backup" &&
     cp -p "$APP/.env" "$NEXT/.env" &&
+    prepare_env "$NEXT/.env" &&
     mv "$APP" "$PREV" &&
     mv "$NEXT" "$APP" &&
     since=$(date +%s) &&

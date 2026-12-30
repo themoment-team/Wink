@@ -88,6 +88,14 @@ function waitingForIssue(task: SyncTask): boolean {
   return index === decisionStep.undecided || index === decisionStep.decided;
 }
 
+/**
+ * 이슈 링크만 뒤늦게 적을 때 쓸 상태. 아직 이슈 단계 전이면 '이슈화가 됐음'으로 올리고,
+ * 사람이 이미 다른 단계(진행중·완료·거절됨 등)로 옮겼으면 상태는 그대로 두고 링크만 적는다 (null).
+ */
+function issuedStepFor(task: SyncTask): number | null {
+  return waitingForIssue(task) ? decisionStep.issued : null;
+}
+
 /** 3) 담당자·마감일이 정해진 태스크의 이슈를 만든다 */
 async function createIssues(project: Project, token: string, dataSourceId: string, board: SyncBoard): Promise<void> {
   const tasks = await notion.tasksReadyForIssue(token, dataSourceId, board);
@@ -127,7 +135,7 @@ async function recoverCreating(
   await prisma.taskIssueLink.update({ where: key, data: { issueNumber: BigInt(found.number), status: "issued" } });
   console.log(`[sync] 생성 결과 불명이던 이슈 복구 (project ${project.id}, ${link.githubRepo}#${found.number}, page ${task.id})`);
   if (link.githubRepo === project.githubRepo) {
-    await notion.updateTaskProgress(token, task.id, board, decisionStep.issued, found.url);
+    await notion.updateTaskProgress(token, task.id, board, issuedStepFor(task), found.url);
   }
 }
 
@@ -146,7 +154,7 @@ async function createIssueForTask(project: Project, token: string, board: SyncBo
     // 이슈는 만들었는데 노션 기록이 실패했던 경우: 이슈 칸이 아직 비어 있으므로 다시 적는다
     if (existing.issueNumber !== null && existing.githubRepo === repo && existing.status === "issued") {
       const url = `https://github.com/${repo}/issues/${existing.issueNumber}`;
-      await notion.updateTaskProgress(token, task.id, board, decisionStep.issued, url);
+      await notion.updateTaskProgress(token, task.id, board, issuedStepFor(task), url);
     }
     return false;
   }

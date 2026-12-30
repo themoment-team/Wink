@@ -383,9 +383,12 @@ export class NotionClient {
     return toSyncTask(await this.request<SyncPage>(`/pages/${pageId}`, `Bearer ${token}`), board);
   }
 
-  /** 상태를 해당 단계로 바꾸고, issueUrl을 넘기면 GitHub 이슈 칸도 채운다. 보드에 그 단계 옵션이 없으면 상태는 그대로 둔다 */
-  async updateTaskProgress(token: string, pageId: string, board: SyncBoard, step: number, issueUrl?: string) {
-    const decision = board.decision ? decisionValue(board.decision, step) : undefined;
+  /**
+   * 상태를 해당 단계로 바꾸고, issueUrl을 넘기면 GitHub 이슈 칸도 채운다.
+   * step이 null이거나 보드에 그 단계 옵션이 없으면 상태는 그대로 둔다.
+   */
+  async updateTaskProgress(token: string, pageId: string, board: SyncBoard, step: number | null, issueUrl?: string) {
+    const decision = board.decision && step !== null ? decisionValue(board.decision, step) : undefined;
     const properties = {
       ...decision,
       ...(issueUrl !== undefined && board.issue ? { [board.issue]: { url: issueUrl } } : {}),

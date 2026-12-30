@@ -206,8 +206,10 @@ async function syncProgress(project: Project, token: string, board: SyncBoard): 
     try {
       const task = await notion.syncTask(token, link.notionPageId, board);
       const index = task.decision === null ? -1 : decisionIndex(task.decision);
-      // 휴지통·거절된 태스크, 사람이 이미 더 뒤 단계로 옮긴 태스크는 상태를 바꾸지 않고 기록만 따라간다
-      if (!task.inTrash && index !== decisionStep.rejected && index < stepOf[target]) {
+      // 휴지통·거절된 태스크, 사람이 이미 더 뒤 단계로 옮긴 태스크, 사람이 보드에 추가한 모르는 상태(-1)는
+      // 상태를 바꾸지 않고 기록만 따라간다. 상태가 비어 있는 태스크는 가장 앞 단계로 보고 옮긴다
+      const known = task.decision === null || index !== -1;
+      if (!task.inTrash && known && index !== decisionStep.rejected && index < stepOf[target]) {
         await notion.updateTaskProgress(token, task.id, board, stepOf[target]);
       }
       await prisma.taskIssueLink.update({

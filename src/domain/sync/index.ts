@@ -4,6 +4,7 @@ import { prisma } from "../../global/db/index.js";
 import {
   ISSUE_TITLE_MAX_LENGTH,
   createIssue,
+  findIssueByMarker,
   findLinkedPulls,
   isGithubConfigured,
   type LinkedPull,
@@ -27,6 +28,8 @@ import { taskContext } from "../task/task.context.js";
 const SYNC_INTERVAL_MS = 5 * 60 * 1000;
 /** 처음 켰을 때 기존 태스크가 한꺼번에 이슈가 되지 않도록 한 번에 만드는 이슈 수를 제한한다 */
 const MAX_ISSUES_PER_SCAN = 10;
+/** 'creating' 행을 생성 결과 불명으로 보는 시간. 한 번의 이슈 생성 요청보다 충분히 길게 잡는다 */
+const CREATING_STALE_MS = 10 * 60 * 1000;
 
 const notion = new NotionClient("", "", new URL("https://localhost/"));
 
@@ -47,6 +50,11 @@ function plain(text: string): string {
   return text.replaceAll("@", "＠").replaceAll("<", "＜").replaceAll(">", "＞").replace(/\s+/g, " ").trim();
 }
 
+/** 이슈 본문에 넣는 태스크 표시. 생성 결과를 모를 때 이 표시로 이미 만든 이슈를 찾는다 */
+function taskMarker(pageId: string): string {
+  return `wink-task:${pageId}`;
+}
+
 function issueBody(task: SyncTask): string {
   const people = [...new Set(task.people.map(({ name }) => plain(name)))];
   return [
@@ -64,7 +72,7 @@ function issueBody(task: SyncTask): string {
     "> PR 본문에 `Closes #이슈번호`를 적거나 PR의 Development에서 이 이슈를 연결하면 노션 상태가 '진행중'으로,",
     `> 그 PR이 \`${config.TASK_DONE_BRANCH}\`에 머지되면 '완료'로 바뀌어요.`,
     "",
-    `<!-- wink-task:${task.id} -->`,
+    `<!-- ${taskMarker(task.id)} -->`,
   ].join("\n");
 }
 
@@ -95,6 +103,34 @@ async function createIssues(project: Project, token: string, dataSourceId: strin
   }
 }
 
+/**
+ * 'creating'으로 남은 행 정리. 이슈 생성 도중 재시작·네트워크 오류가 나면 이슈가 만들어졌는지 알 수 없다.
+ * 진행 중인 생성과 겹치지 않게 충분히 지난 행만 보고, 본문 표시로 이슈를 찾으면 이어 붙이고 없으면 지워 다시 시도한다.
+ */
+async function recoverCreating(
+  project: Project,
+  token: string,
+  board: SyncBoard,
+  task: SyncTask,
+  link: { githubRepo: string; createdAt: Date },
+): Promise<void> {
+  if (Date.now() - link.createdAt.getTime() < CREATING_STALE_MS) return;
+  const key = { projectId_notionPageId: { projectId: project.id, notionPageId: task.id } };
+  // GitHub와 DB 시계 차이를 감안해 조금 앞부터 찾는다
+  const since = new Date(link.createdAt.getTime() - 10 * 60 * 1000);
+  const found = await findIssueByMarker(project.githubInstallationId!, link.githubRepo, taskMarker(task.id), since);
+  if (!found) {
+    await prisma.taskIssueLink.deleteMany({ where: { projectId: project.id, notionPageId: task.id, status: "creating" } });
+    console.warn(`[sync] 생성되지 않은 이슈 기록 정리, 다음 검사에서 다시 만듦 (project ${project.id}, page ${task.id})`);
+    return;
+  }
+  await prisma.taskIssueLink.update({ where: key, data: { issueNumber: BigInt(found.number), status: "issued" } });
+  console.log(`[sync] 생성 결과 불명이던 이슈 복구 (project ${project.id}, ${link.githubRepo}#${found.number}, page ${task.id})`);
+  if (link.githubRepo === project.githubRepo) {
+    await notion.updateTaskProgress(token, task.id, board, decisionStep.issued, found.url);
+  }
+}
+
 /** 태스크 하나의 이슈를 만든다. 새로 만들었으면 true */
 async function createIssueForTask(project: Project, token: string, board: SyncBoard, task: SyncTask): Promise<boolean> {
   const installationId = project.githubInstallationId!;
@@ -102,6 +138,10 @@ async function createIssueForTask(project: Project, token: string, board: SyncBo
   if (task.inTrash || !issueTitle(task)) return false;
   const key = { projectId_notionPageId: { projectId: project.id, notionPageId: task.id } };
   const existing = await prisma.taskIssueLink.findUnique({ where: key });
+  if (existing?.status === "creating") {
+    await recoverCreating(project, token, board, task, existing);
+    return false;
+  }
   if (existing) {
     // 이슈는 만들었는데 노션 기록이 실패했던 경우: 이슈 칸이 아직 비어 있으므로 다시 적는다
     if (existing.issueNumber !== null && existing.githubRepo === repo && existing.status === "issued") {
@@ -124,10 +164,10 @@ async function createIssueForTask(project: Project, token: string, board: SyncBo
     issue = await createIssue(installationId, repo, issueTitle(task), issueBody(task));
   } catch (error) {
     // GitHub가 거절했으면(상태 코드 있음) 이슈가 없으므로 다음 검사에서 다시 시도한다.
-    // 시간 초과처럼 결과를 모르면 중복을 막으려고 'creating'으로 남기고 운영자가 확인하게 한다.
+    // 시간 초과처럼 결과를 모르면 중복을 막으려고 'creating'으로 남기고, 나중에 recoverCreating이 확인한다.
     const status = (error as { status?: unknown }).status;
     if (typeof status === "number") await prisma.taskIssueLink.delete({ where: key });
-    else console.error(`[sync] 이슈 생성 결과 불명 - task_issue_link 확인 필요 (project ${project.id}, page ${task.id})`);
+    else console.warn(`[sync] 이슈 생성 결과 불명 - ${CREATING_STALE_MS / 60_000}분 뒤 확인 (project ${project.id}, page ${task.id})`);
     throw error;
   }
   await prisma.taskIssueLink.update({ where: key, data: { issueNumber: BigInt(issue.number), status: "issued" } });

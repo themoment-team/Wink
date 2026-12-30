@@ -428,6 +428,31 @@ export async function findLinkedPulls(
   return new Map([...result].map(([number, pulls]) => [number, [...pulls.values()]]));
 }
 
+/**
+ * since 이후에 만들어진 이슈 중 본문에 marker가 든 이슈를 찾는다 (최근 300개까지).
+ * 이슈 생성 결과를 모를 때 이미 만들어졌는지 확인하는 데 쓴다.
+ */
+export async function findIssueByMarker(
+  installationId: bigint,
+  fullName: string,
+  marker: string,
+  since: Date,
+): Promise<{ number: number; url: string } | null> {
+  const { owner, repo } = splitFullName(fullName);
+  const octokit = await getInstallationOctokit(installationId);
+  for (let page = 1; page <= 3; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+      owner, repo, state: "all", sort: "created", direction: "desc", since: since.toISOString(), per_page: 100, page,
+    });
+    for (const issue of data) {
+      if (new Date(issue.created_at) < since) return null; // 생성일 내림차순이므로 더 볼 필요 없다
+      if (!issue.pull_request && issue.body?.includes(marker)) return { number: issue.number, url: issue.html_url };
+    }
+    if (data.length < 100) break;
+  }
+  return null;
+}
+
 export interface IssueSummary {
   number: number;
   title: string;

@@ -188,8 +188,8 @@ main() {
     [[ "$source_db" != "$app_path" && "$source_db" != "$app_path/"* ]]; then
     DB="$source_db"
   fi
-  if [ ! -e "$source_db" ] && [ ! -e "$DB" ]; then
-    log "배포할 수 없습니다. DB가 없습니다: $source_db 또는 $DB"
+  if [ ! -e "$source_db" ]; then
+    log "배포할 수 없습니다. DB가 없습니다: $source_db"
     exit 1
   fi
 

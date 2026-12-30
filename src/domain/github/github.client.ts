@@ -342,6 +342,92 @@ export async function createIssue(
   return created;
 }
 
+export interface LinkedPull {
+  number: number;
+  /** PR이 향하는 브랜치 (예: develop) */
+  base: string;
+  merged: boolean;
+  open: boolean;
+}
+
+/** 닫기 키워드 (https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue) */
+const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:([\w.-]+\/[\w.-]+))?#(\d+)\b/gi;
+
+/** PR 본문에서 이 저장소 이슈를 가리키는 닫기 키워드의 이슈 번호를 찾는다 ("Closes #12", "fixes: owner/repo#12") */
+export function closingIssueNumbers(body: string | null | undefined, fullName: string): Set<number> {
+  const numbers = new Set<number>();
+  for (const match of (body ?? "").matchAll(CLOSING_KEYWORD)) {
+    if (match[1] && match[1].toLowerCase() !== fullName.toLowerCase()) continue;
+    numbers.add(Number(match[2]));
+  }
+  return numbers;
+}
+
+/**
+ * 이슈마다 연결된 PR을 찾는다.
+ * - PR 본문의 닫기 키워드: GitHub는 기본 브랜치로 향하는 PR의 키워드만 연결해 주므로, develop으로 향하는 PR도
+ *   잡히도록 최근 수정된 PR(열림·닫힘)을 직접 읽어 본문을 확인한다.
+ * - Development 링크(수동 연결)와 기본 브랜치 PR의 키워드: GraphQL closedByPullRequestsReferences로 확인한다.
+ * installationId와 fullName은 createIssue처럼 같은 project 레코드에서 함께 가져온다.
+ */
+export async function findLinkedPulls(
+  installationId: bigint,
+  fullName: string,
+  issueNumbers: number[],
+): Promise<Map<number, LinkedPull[]>> {
+  const result = new Map<number, Map<number, LinkedPull>>(issueNumbers.map((number) => [number, new Map()]));
+  if (!issueNumbers.length) return new Map();
+  const { owner, repo } = splitFullName(fullName);
+  const octokit = await getInstallationOctokit(installationId);
+
+  // 최근 수정 순으로 최대 300개. 오래 방치된 PR은 아래 GraphQL(수동 연결·기본 브랜치)로만 잡힌다
+  for (let page = 1; page <= 3; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
+      owner, repo, state: "all", sort: "updated", direction: "desc", per_page: 100, page,
+    });
+    for (const pull of data) {
+      for (const number of closingIssueNumbers(pull.body, fullName)) {
+        result.get(number)?.set(pull.number, {
+          number: pull.number, base: pull.base.ref, merged: pull.merged_at !== null, open: pull.state === "open",
+        });
+      }
+    }
+    if (data.length < 100) break;
+  }
+
+  // 한 번에 묻는 이슈 수를 제한해 GraphQL 요청 크기를 줄인다
+  for (let start = 0; start < issueNumbers.length; start += 20) {
+    const chunk = issueNumbers.slice(start, start + 20);
+    const fields = chunk.map((number) => `i${number}: issue(number: ${number}) {
+      closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number baseRefName merged state } }
+    }`).join("\n");
+    type Refs = { closedByPullRequestsReferences: { nodes: { number: number; baseRefName: string; merged: boolean; state: string }[] } } | null;
+    type Data = { repository: Record<string, Refs> | null };
+    let data: Data;
+    try {
+      data = await octokit.graphql<Data>(
+        `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields} } }`,
+        { owner, repo },
+      );
+    } catch (error) {
+      // 삭제·이전된 이슈가 섞이면 그 이슈만 null로 오고 errors가 붙는다. 나머지 결과는 그대로 쓴다
+      // (@octokit/graphql의 GraphqlResponseError. 직접 의존하지 않으려고 이름과 모양으로 구분한다)
+      const partial = error instanceof Error && error.name === "GraphqlResponseError"
+        ? (error as { data?: Data | null }).data : undefined;
+      if (!partial) throw error;
+      data = partial;
+    }
+    for (const number of chunk) {
+      for (const pull of data.repository?.[`i${number}`]?.closedByPullRequestsReferences.nodes ?? []) {
+        result.get(number)?.set(pull.number, {
+          number: pull.number, base: pull.baseRefName, merged: pull.merged, open: pull.state === "OPEN",
+        });
+      }
+    }
+  }
+  return new Map([...result].map(([number, pulls]) => [number, [...pulls.values()]]));
+}
+
 export interface IssueSummary {
   number: number;
   title: string;

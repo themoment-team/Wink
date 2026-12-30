@@ -28,6 +28,9 @@ vi .env
 | `DISCORD_TOKEN` | 봇 토큰 |
 | `ENCRYPTION_KEY` | `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` 로 만든 값 |
 | `DATABASE_URL`, `PORT` | 비워 두기 (docker-compose.yml이 `file:/app/data/wink.db`, `3000`으로 지정) |
+| `TASK_DONE_BRANCH` | 연결된 PR이 머지되면 노션 태스크를 '완료'로 바꿀 브랜치. 비우면 `develop` |
+
+- 태스크 자동 동기화는 GitHub App의 **Pull requests: Read-only** 권한이 필요합니다. 권한을 추가하면 설치한 조직·계정에서 승인해야 적용됩니다.
 
 - `ENCRYPTION_KEY`는 **한 번 정하면 바꾸거나 잃어버리면 안 됩니다.** 바뀌면 DB에 저장된 토큰을 복호화할 수 없습니다. 따로 안전한 곳에 보관하세요.
 - GitHub App 키는 `secrets/` 폴더에 두면 컨테이너 안 `/app/secrets/`에 읽기 전용으로 연결됩니다.

@@ -77,9 +77,27 @@ model Project {
   notionConnection   PanelNotionConnection?
   alertSubscriptions AlertSubscription[]
   issueNotifications IssueNotification[]
+  taskIssueLinks     TaskIssueLink[]
 
   @@index([guildId])
   @@map("project")
+}
+
+// 노션 태스크 ↔ 자동 생성한 GitHub 이슈. 태스크당 한 행이라 담당자·마감일을 고쳐도 이슈를 다시 만들지 않는다
+model TaskIssueLink {
+  projectId    Int      @map("project_id")
+  notionPageId String   @map("notion_page_id")
+  githubRepo   String   @map("github_repo") // 이슈를 만든 저장소 (연결 저장소가 바뀌면 동기화하지 않음)
+  issueNumber  BigInt?  @map("issue_number") // 이슈 생성 중이면 null
+  status       String   @default("creating") // "creating" | "issued" | "in_progress" | "done"
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, notionPageId])
+  @@index([status])
+  @@map("task_issue_link")
 }
 
 model AlertSubscription {

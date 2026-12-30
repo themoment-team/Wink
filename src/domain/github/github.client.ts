@@ -342,6 +342,140 @@ export async function createIssue(
   return created;
 }
 
+export interface LinkedPull {
+  number: number;
+  /** PR이 향하는 브랜치 (예: develop) */
+  base: string;
+  merged: boolean;
+  open: boolean;
+}
+
+/** 닫기 키워드 (https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue) */
+const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:([\w.-]+\/[\w.-]+))?#(\d+)\b/gi;
+
+/** PR 본문에서 이 저장소 이슈를 가리키는 닫기 키워드의 이슈 번호를 찾는다 ("Closes #12", "fixes: owner/repo#12") */
+export function closingIssueNumbers(body: string | null | undefined, fullName: string): Set<number> {
+  const numbers = new Set<number>();
+  for (const match of (body ?? "").matchAll(CLOSING_KEYWORD)) {
+    if (match[1] && match[1].toLowerCase() !== fullName.toLowerCase()) continue;
+    numbers.add(Number(match[2]));
+  }
+  return numbers;
+}
+
+/** 저장소별 PR 본문 스캔 결과. checkedUntil은 지금까지 본 PR 중 가장 최근 updated_at */
+const pullScans = new Map<string, {
+  checkedUntil: string | null;
+  pulls: Map<number, { issues: Set<number>; pull: LinkedPull }>;
+}>();
+
+/**
+ * 이슈마다 연결된 PR을 찾는다.
+ * - PR 본문의 닫기 키워드: GitHub는 기본 브랜치로 향하는 PR의 키워드만 연결해 주므로, develop으로 향하는 PR도
+ *   잡히도록 최근 수정된 PR(열림·닫힘)을 직접 읽어 본문을 확인한다.
+ * - Development 링크(수동 연결)와 기본 브랜치 PR의 키워드: GraphQL closedByPullRequestsReferences로 확인한다.
+ * installationId와 fullName은 createIssue처럼 같은 project 레코드에서 함께 가져온다.
+ */
+export async function findLinkedPulls(
+  installationId: bigint,
+  fullName: string,
+  issueNumbers: number[],
+): Promise<Map<number, LinkedPull[]>> {
+  const result = new Map<number, Map<number, LinkedPull>>(issueNumbers.map((number) => [number, new Map()]));
+  if (!issueNumbers.length) return new Map();
+  const { owner, repo } = splitFullName(fullName);
+  const octokit = await getInstallationOctokit(installationId);
+
+  // PR 본문 스캔은 저장소별로 메모리에 쌓아 두고, 지난 확인 이후 수정된 PR만 다시 받는다 (보통 요청 1번).
+  // 봇을 재시작하면 처음 한 번은 최근 수정 순으로 최대 300개를 받는다. 그보다 오래 방치된 PR은
+  // 아래 GraphQL(수동 연결·기본 브랜치)로만 잡힌다.
+  const scanKey = `${installationId}:${fullName.toLowerCase()}`;
+  const scan = pullScans.get(scanKey) ?? { checkedUntil: null, pulls: new Map() };
+  let newest = scan.checkedUntil;
+  pages: for (let page = 1; page <= 3; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
+      owner, repo, state: "all", sort: "updated", direction: "desc", per_page: 100, page,
+    });
+    for (const pull of data) {
+      // ISO 8601 UTC 문자열이라 문자열 비교로 시각을 비교할 수 있다
+      if (scan.checkedUntil && pull.updated_at < scan.checkedUntil) break pages;
+      if (!newest || pull.updated_at > newest) newest = pull.updated_at;
+      scan.pulls.set(pull.number, {
+        issues: closingIssueNumbers(pull.body, fullName),
+        pull: { number: pull.number, base: pull.base.ref, merged: pull.merged_at !== null, open: pull.state === "open" },
+      });
+    }
+    if (data.length < 100) break;
+  }
+  scan.checkedUntil = newest;
+  pullScans.set(scanKey, scan);
+  for (const { issues, pull } of scan.pulls.values()) {
+    for (const number of issues) result.get(number)?.set(pull.number, pull);
+  }
+
+  // 한 번에 묻는 이슈 수를 제한해 GraphQL 요청 크기를 줄인다
+  for (let start = 0; start < issueNumbers.length; start += 20) {
+    const chunk = issueNumbers.slice(start, start + 20);
+    const fields = chunk.map((number) => `i${number}: issue(number: ${number}) {
+      closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number baseRefName merged state } }
+    }`).join("\n");
+    type Refs = { closedByPullRequestsReferences: { nodes: { number: number; baseRefName: string; merged: boolean; state: string }[] } } | null;
+    type Data = { repository: Record<string, Refs> | null };
+    let data: Data;
+    try {
+      data = await octokit.graphql<Data>(
+        `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields} } }`,
+        { owner, repo },
+      );
+    } catch (error) {
+      // 삭제·이전된 이슈가 섞이면 그 이슈만 null로 오고 errors가 붙는다. 나머지 결과는 그대로 쓴다
+      // (@octokit/graphql의 GraphqlResponseError. 직접 의존하지 않으려고 이름과 모양으로 구분한다)
+      const partial = error instanceof Error && error.name === "GraphqlResponseError"
+        ? (error as { data?: Data | null }).data : undefined;
+      if (!partial) {
+        // 쿼리 전체가 실패해도 위에서 PR 본문으로 찾은 연결은 그대로 반영하도록 이 묶음만 건너뛴다
+        const status = (error as { status?: unknown }).status;
+        console.warn(`[github] 연결된 PR GraphQL 조회 실패 - 본문 키워드 결과만 사용 (${fullName}, ${typeof status === "number" ? `status=${status}` : error instanceof Error ? error.name : "unknown"})`);
+        continue;
+      }
+      data = partial;
+    }
+    for (const number of chunk) {
+      for (const pull of data.repository?.[`i${number}`]?.closedByPullRequestsReferences.nodes ?? []) {
+        result.get(number)?.set(pull.number, {
+          number: pull.number, base: pull.baseRefName, merged: pull.merged, open: pull.state === "OPEN",
+        });
+      }
+    }
+  }
+  return new Map([...result].map(([number, pulls]) => [number, [...pulls.values()]]));
+}
+
+/**
+ * since 이후에 만들어진 이슈 중 본문에 marker가 든 이슈를 찾는다 (최근 300개까지).
+ * 이슈 생성 결과를 모를 때 이미 만들어졌는지 확인하는 데 쓴다.
+ */
+export async function findIssueByMarker(
+  installationId: bigint,
+  fullName: string,
+  marker: string,
+  since: Date,
+): Promise<{ number: number; url: string } | null> {
+  const { owner, repo } = splitFullName(fullName);
+  const octokit = await getInstallationOctokit(installationId);
+  for (let page = 1; page <= 3; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/issues", {
+      owner, repo, state: "all", sort: "created", direction: "desc", since: since.toISOString(), per_page: 100, page,
+    });
+    for (const issue of data) {
+      if (new Date(issue.created_at) < since) return null; // 생성일 내림차순이므로 더 볼 필요 없다
+      if (!issue.pull_request && issue.body?.includes(marker)) return { number: issue.number, url: issue.html_url };
+    }
+    if (data.length < 100) break;
+  }
+  return null;
+}
+
 export interface IssueSummary {
   number: number;
   title: string;
